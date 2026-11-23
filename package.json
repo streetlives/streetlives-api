@@ -10,11 +10,12 @@
     "prodFunctionName": "StreetlivesApiProdFunction"
   },
   "scripts": {
-    "dev": "PORT=3001 NODE_ENV=development nodemon -w src --exec \"babel-node src\"",
-    "build": "babel src -s -D -d dist",
+    "dev": "PORT=3001 NODE_ENV=development nodemon -w src -e js,mjs,json,ts --exec \"babel-node --extensions .js,.ts src\"",
+    "build": "babel src -s -D -x .js,.ts -d dist",
     "start": "NODE_ENV=production node dist",
     "prestart": "npm run build",
     "lint": "eslint .",
+    "check-types": "tsc --noEmit",
     "test": "NODE_ENV=test jest --runInBand --coverage --forceExit",
     "test:watch": "NODE_ENV=test jest --watch --runInBand",
     "build-zip": "npm run build && (cd dist; zip -r ../`date +%Y-%m-%d`-streetlives-api-`git rev-parse --short HEAD`.zip *)",
@@ -67,7 +68,9 @@
     "@babel/core": "^7.4.5",
     "@babel/node": "^7.4.5",
     "@babel/preset-env": "^7.4.5",
+    "@babel/preset-typescript": "^7.29.7",
     "@babel/register": "^7.8.6",
+    "@types/node": "^18.19.130",
     "eslint": "^4.18.2",
     "eslint-config-airbnb-base": "^12.1.0",
     "eslint-plugin-import": "^2.8.0",
@@ -79,6 +82,7 @@
     "sequelize-cli": "^6.6.2",
     "supertest": "^3.0.0",
     "trace": "^3.1.1",
+    "typescript": "~5.9.3",
     "uuid": "^3.2.1"
   },
   "pre-commit": [
