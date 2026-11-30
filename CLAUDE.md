@@ -227,6 +227,28 @@ user in that group silently narrows what they can edit.
 
 **Comment highlights**: `src/controllers/comment-highlights.js` uses `src/controllers/openai.js` to call the OpenAI API (model `gpt-5`) with a structured output schema. Highlights are stored in the `location_comment_highlights` table. Historic comments stored as JSON objects with `whatWentWell`/`whatCouldBeImproved` keys are normalized before being sent to the LLM.
 
+**Response cache** (`src/services/cache.js`): `GET /locations-by-slug/:slug` is cached in Valkey
+(ElastiCache Serverless, `infra/response-cache.yaml`) when `CACHE_ENABLED=true`, with an
+`X-Api-Cache: HIT|MISS|BYPASS` header (not `X-Cache`, which CloudFront sets on API Gateway's
+responses). Every cache failure falls through to Postgres. Entries have **no TTL**: a committed write
+drops exactly the locations it touched (current and old slugs), which
+`src/services/location-cache-invalidation.js` works out from the rows `data-changes.js` writes. So a
+write that bypasses `data-changes.js` stays invisible **until the next edit to that location or a
+flush**, and a write to a model that file doesn't map flushes everything. Each entry has a random,
+never-reused token, deleted with it in one `DEL`. A response is stored only if the token its request
+started with is still there, which keeps a read that raced a write or a flush from being stored, and
+an entry without a token is never served. If Valkey can't be reached when a write commits, the old
+response stays cached and a `cache: invalidation` error is logged. The one time-based expiry is a
+holiday schedule, which the response drops the day after its `valid_to`.
+
+The cache fills on demand: the first request for a slug after it was dropped is a miss, and stores
+the response. **After a deploy that changes the response shape, or a migration that edits reference
+data** (taxonomies, languages, eligibility parameters, neighborhoods), start with an empty cache by
+setting `CACHE_KEY_PREFIX` to a value never used before: neither goes through a write the cache can
+see. Do the same when turning the cache back on after `CACHE_ENABLED=false`, since edits made while
+it was off invalidated nothing. Never go back to an old prefix, whose entries missed every
+invalidation since. They have no expiry, so they also keep using storage until they are deleted.
+
 **Validation**: Request validation uses Joi schemas defined per-controller in `src/controllers/validation/`.
 
 **Testing**: All tests are integration tests that hit a real Postgres database named `test`. `test/setup.js` drops and recreates all tables before the suite runs (`sequelize.sync({ force: true })`), then applies specific migrations needed for slug and age-filter features. There are no mocks of the database.
@@ -257,3 +279,8 @@ user in that group silently narrows what they can edit.
 | `LOCATION_PHOTO_STORAGE_DRIVER` | inferred | `s3` when a bucket is set, or `memory` for the test suite |
 | `CHANGE_FEED_ALLOWED_CLIENT_IDS` | — | Cognito app client ids allowed to read `/location-changes` and `/location-edits`. Unset ⇒ nobody (403) |
 | `CHANGE_FEED_SETTLE_SECONDS` | 120 | Newest seconds the change feed holds back so a cursor can't pass an uncommitted row |
+| `CACHE_ENABLED` | `false` | Turns on the Valkey response cache; needs `CACHE_URL` too |
+| `CACHE_URL` | — | `rediss://<endpoint>:6379` for ElastiCache (TLS); from `infra/response-cache.yaml`'s output |
+| `CACHE_TTL_SECONDS` | 0 | 0 keeps entries until a write invalidates them; a positive value caps their lifetime as a safety net |
+| `CACHE_KEY_PREFIX` | — | Namespaces keys; a never-used value starts with an empty cache (see "Response cache") |
+| `CACHE_CONNECT_TIMEOUT_MS` / `CACHE_COMMAND_TIMEOUT_MS` | 1000 / 250 | Bounds on what a slow cache can add to a request |
