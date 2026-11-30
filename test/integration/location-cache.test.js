@@ -13,7 +13,6 @@ import app from '../../src/app';
 import models from '../../src/models';
 import geometry from '../../src/utils/geometry';
 import * as cache from '../../src/services/cache';
-import { warmLocationCache } from '../../src/services/cache-warm';
 
 const { CACHE_URL } = process.env;
 const describeWithServer = CACHE_URL ? describe : describe.skip;
@@ -55,11 +54,11 @@ describe('locations-by-slug cache', () => {
     process.env = { ...originalEnv };
   });
 
-  it('serves straight from Postgres, with no X-Cache header, when the cache is off', async () => {
+  it('serves from Postgres, with no X-Api-Cache header, when the cache is off', async () => {
     await useCache({ CACHE_ENABLED: 'false' });
     const res = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
     expect(res.body.id).toBe(location.id);
-    expect(res.headers['x-cache']).toBeUndefined();
+    expect(res.headers['x-api-cache']).toBeUndefined();
   });
 
   describe('when the cache is unreachable', () => {
@@ -83,7 +82,7 @@ describe('locations-by-slug cache', () => {
     it('still answers reads from Postgres', async () => {
       const res = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
       expect(res.body.id).toBe(location.id);
-      expect(res.headers['x-cache']).toBe('BYPASS');
+      expect(res.headers['x-api-cache']).toBe('BYPASS');
     });
 
     it('still commits writes, and logs that invalidation failed', async () => {
@@ -100,7 +99,7 @@ describe('locations-by-slug cache', () => {
     let otherLocation;
     let otherSlug;
 
-    const xCache = async path => (await request(app).get(path)).headers['x-cache'];
+    const xCache = async path => (await request(app).get(path)).headers['x-api-cache'];
 
     beforeAll(withServer(async () => {
       admin = new Redis(CACHE_URL);
@@ -132,10 +131,10 @@ describe('locations-by-slug cache', () => {
 
     it('misses, then hits with the same body, and keeps it with no expiry', async () => {
       const miss = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(miss.headers['x-cache']).toBe('MISS');
+      expect(miss.headers['x-api-cache']).toBe('MISS');
 
       const hit = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(hit.headers['x-cache']).toBe('HIT');
+      expect(hit.headers['x-api-cache']).toBe('HIT');
       expect(hit.headers['content-type']).toMatch(/^application\/json/);
       expect(hit.text).toBe(miss.text);
 
@@ -152,7 +151,7 @@ describe('locations-by-slug cache', () => {
         .expect(204);
 
       const afterWrite = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(afterWrite.headers['x-cache']).toBe('MISS');
+      expect(afterWrite.headers['x-api-cache']).toBe('MISS');
       expect(afterWrite.body.description).toBe('Updated description');
       expect(await xCache(`/locations-by-slug/${slug}`)).toBe('HIT');
 
@@ -167,13 +166,13 @@ describe('locations-by-slug cache', () => {
         .send({ number: '2125551234' })
         .expect(201);
       const withPhone = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(withPhone.headers['x-cache']).toBe('MISS');
+      expect(withPhone.headers['x-api-cache']).toBe('MISS');
       const phone = withPhone.body.Phones.find(({ number }) => number === '2125551234');
       expect(phone).toBeDefined();
 
       await request(app).delete(`/phones/${phone.id}`).expect(204);
       const withoutPhone = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(withoutPhone.headers['x-cache']).toBe('MISS');
+      expect(withoutPhone.headers['x-api-cache']).toBe('MISS');
       expect(withoutPhone.body.Phones.map(({ id }) => id)).not.toContain(phone.id);
     });
 
@@ -192,14 +191,14 @@ describe('locations-by-slug cache', () => {
         .send({ description: 'Renamed in place' })
         .expect(204);
       const updated = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(updated.headers['x-cache']).toBe('MISS');
+      expect(updated.headers['x-api-cache']).toBe('MISS');
       expect(updated.body.Services.find(({ id }) => id === service.id).description)
         .toBe('Renamed in place');
 
       // The service's links to its locations go with it, so this one is resolved before delete.
       await request(app).delete(`/services/${service.id}`).expect(204);
       const deleted = await request(app).get(`/locations-by-slug/${slug}`).expect(200);
-      expect(deleted.headers['x-cache']).toBe('MISS');
+      expect(deleted.headers['x-api-cache']).toBe('MISS');
       expect(deleted.body.Services.map(({ id }) => id)).not.toContain(service.id);
 
       expect(await xCache(`/locations-by-slug/${otherSlug}`)).toBe('HIT');
@@ -227,6 +226,39 @@ describe('locations-by-slug cache', () => {
       expect(await xCache(`/locations-by-slug/${slug}`)).toBe('MISS');
     });
 
+    // The slug was never edited or cached before, so nothing but its token tells the two apart.
+    it('refuses to store a response read before a flush', async () => {
+      const { token } = await cache.getCachedLocationResponse(slug);
+      await cache.flushLocations();
+      expect(await cache.setCachedLocationResponse(token, '{"stale":true}')).toBe(false);
+
+      // Nor once a later request has been given a token of its own.
+      const later = await cache.getCachedLocationResponse(slug);
+      expect(later.value).toBeNull();
+      expect(await cache.setCachedLocationResponse(token, '{"stale":true}')).toBe(false);
+      expect(await cache.setCachedLocationResponse(later.token, '{"fresh":true}')).toBe(true);
+      expect((await cache.getCachedLocationResponse(slug)).value).toBe('{"fresh":true}');
+    });
+
+    it('deletes, rather than serves, a response whose token is missing', async () => {
+      await request(app).get(`/locations-by-slug/${slug}`).expect(200);
+      await admin.del(`locations:{${slug}}:token`);
+
+      const { value } = await cache.getCachedLocationResponse(slug);
+      expect(value).toBeNull();
+      expect(await admin.exists(`locations:{${slug}}:body`)).toBe(0);
+    });
+
+    it('keeps a token for good only once its response is stored', async () => {
+      const { token } = await cache.getCachedLocationResponse(slug);
+      const pending = await admin.ttl(`locations:{${slug}}:token`);
+      expect(pending).toBeGreaterThan(0);
+      expect(pending).toBeLessThanOrEqual(60);
+
+      expect(await cache.setCachedLocationResponse(token, '{}')).toBe(true);
+      expect(await admin.ttl(`locations:{${slug}}:token`)).toBe(-1);
+    });
+
     it('expires a response at the start of the day after its holiday schedule ends', async () => {
       const { token } = await cache.getCachedLocationResponse(slug);
       const expiresAt = new Date(Date.now() + 60000);
@@ -236,27 +268,38 @@ describe('locations-by-slug cache', () => {
       expect(pttl).toBeLessThanOrEqual(60000);
     });
 
-    it('warms every location, then leaves cached ones alone', async () => {
-      const first = await warmLocationCache();
-      // Other suites' fixtures may include locations without an address, which can't be built.
-      expect(first.failed).not.toContain(slug);
-      expect(first.warmed).toBeGreaterThanOrEqual(2);
+    it('flushes every cached location', async () => {
+      await request(app).get(`/locations-by-slug/${slug}`).expect(200);
+      await request(app).get(`/locations-by-slug/${otherSlug}`).expect(200);
+
+      expect(await cache.flushLocations()).toBe(2);
+
+      expect(await xCache(`/locations-by-slug/${slug}`)).toBe('MISS');
+      expect(await xCache(`/locations-by-slug/${otherSlug}`)).toBe('MISS');
+    });
+
+    it('flushes only its own key prefix', async () => {
+      await request(app).get(`/locations-by-slug/${slug}`).expect(200);
+      await useCache({ CACHE_ENABLED: 'true', CACHE_KEY_PREFIX: 'v2:' });
+      expect(await cache.connect()).toBe(true);
+      expect(await xCache(`/locations-by-slug/${slug}`)).toBe('MISS');
       expect(await xCache(`/locations-by-slug/${slug}`)).toBe('HIT');
-      expect(await xCache(`/locations-by-slug/${otherSlug}`)).toBe('HIT');
 
-      const second = await warmLocationCache();
-      expect(second.warmed).toBe(0);
-      expect(second.alreadyCached).toBe(first.warmed);
+      expect(await cache.flushLocations()).toBe(1);
 
-      const flushed = await warmLocationCache({ flush: true });
-      expect(flushed.flushed).toBeGreaterThan(0);
-      expect(flushed.warmed).toBe(first.warmed);
+      expect(await xCache(`/locations-by-slug/${slug}`)).toBe('MISS');
+      expect(await admin.exists(`locations:{${slug}}:body`)).toBe(1);
     });
 
     it('does not cache a 404', async () => {
       await request(app).get('/locations-by-slug/no-such-slug').expect(404);
       const res = await request(app).get('/locations-by-slug/no-such-slug').expect(404);
-      expect(res.headers['x-cache']).toBeUndefined();
+      expect(res.headers['x-api-cache']).toBeUndefined();
+      // Only a short-lived token is left, so made-up slugs can't fill the cache.
+      expect(await admin.exists('locations:{no-such-slug}:body')).toBe(0);
+      const ttl = await admin.ttl('locations:{no-such-slug}:token');
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(60);
     });
   });
 });

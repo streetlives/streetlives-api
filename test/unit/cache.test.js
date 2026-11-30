@@ -4,7 +4,7 @@
 /* eslint-disable no-console */
 
 // Exercises src/services/cache.js against an in-memory stand-in for ioredis, so the rules that
-// keep the cache optional (fail open, never throw, skip while disconnected) and the version check
+// keep the cache optional (fail open, never throw, skip while disconnected) and the token check
 // that keeps a stale read from being stored are covered without a server.
 // test/integration/location-cache.test.js covers the real client, the Lua script and the endpoint.
 
@@ -23,6 +23,8 @@ jest.mock('ioredis', () => {
       this.store = new Map();
       this.expiries = new Map();
       this.failWith = null;
+      this.failDeleteOf = null;
+      this.deletes = [];
       FakeRedis.instances.push(this);
     }
 
@@ -36,15 +38,20 @@ jest.mock('ioredis', () => {
       this.definedCommands = [...(this.definedCommands || []), name];
     }
 
-    async mget(...keys) {
+    // What the two Lua scripts in cache.js do (TTLs aside).
+    async readLocation(body, token, newToken) {
       this.check();
-      return keys.map(key => (this.store.has(key) ? this.store.get(key) : null));
+      if (this.store.has(token)) {
+        return [this.store.has(body) ? this.store.get(body) : null, this.store.get(token)];
+      }
+      this.store.delete(body);
+      this.store.set(token, newToken);
+      return [null, newToken];
     }
 
-    // What the Lua script in cache.js does.
-    async storeLocationIfCurrent(body, version, readVersion, value, expiry) {
+    async storeLocationIfCurrent(body, token, callerToken, value, expiry) {
       this.check();
-      if ((this.store.get(version) || '0') !== readVersion) {
+      if (this.store.get(token) !== callerToken) {
         return 0;
       }
       this.store.set(body, value);
@@ -52,23 +59,33 @@ jest.mock('ioredis', () => {
       return 1;
     }
 
+    // One page per stored token, so a flush has to carry on after a page that fails.
+    async scan(cursor) {
+      this.check();
+      if (cursor === '0') {
+        this.scanned = [...this.store.keys()].filter(key => key.endsWith(':token'));
+      }
+      const index = Number(cursor);
+      const next = index + 1 < this.scanned.length ? String(index + 1) : '0';
+      return [next, this.scanned.slice(index, index + 1)];
+    }
+
     pipeline() {
       const commands = [];
       const pipeline = {
-        incr: (key) => { commands.push(() => this.incrSync(key)); return pipeline; },
-        del: (key) => { commands.push(() => this.store.delete(key)); return pipeline; },
+        del: (...keys) => { commands.push(keys); return pipeline; },
         exec: async () => {
           this.check();
-          return commands.map(command => [null, command()]);
+          return commands.map((keys) => {
+            this.deletes.push(keys);
+            if (keys.includes(this.failDeleteOf)) {
+              return [new Error('DEL failed'), null];
+            }
+            return [null, keys.filter(key => this.store.delete(key)).length];
+          });
         },
       };
       return pipeline;
-    }
-
-    incrSync(key) {
-      const next = Number(this.store.get(key) || 0) + 1;
-      this.store.set(key, String(next));
-      return next;
     }
 
     disconnect() {
@@ -118,7 +135,7 @@ describe('location response cache', () => {
 
   it('misses, stores with no expiry by default, then hits', async () => {
     const miss = await cache.getCachedLocationResponse('some-slug');
-    expect(miss).toEqual({ token: { slug: 'some-slug', version: '0' }, value: null });
+    expect(miss).toEqual({ token: { slug: 'some-slug', id: expect.any(String) }, value: null });
 
     expect(await cache.setCachedLocationResponse(miss.token, '{"id":1}')).toBe(true);
     expect(latestClient().expiries.get('locations:{some-slug}:body')).toBe('');
@@ -148,7 +165,7 @@ describe('location response cache', () => {
     process.env.CACHE_KEY_PREFIX = 'stage:';
     await cache.getCachedLocationResponse('x');
     expect(latestClient().url).toBe('rediss://cache.test.invalid:6379');
-    expect(latestClient().definedCommands).toEqual(['storeLocationIfCurrent']);
+    expect(latestClient().definedCommands).toEqual(['readLocation', 'storeLocationIfCurrent']);
     expect(latestClient().options).toEqual(expect.objectContaining({
       keyPrefix: 'stage:',
       connectTimeout: 1000,
@@ -178,13 +195,45 @@ describe('location response cache', () => {
     expect((await cache.getCachedLocationResponse('a')).value).toBeNull();
   });
 
+  // Were they separate commands, one could fail and leave the old response being served.
+  it('deletes an entry and its token in one command', async () => {
+    const { token } = await cache.getCachedLocationResponse('a');
+    await cache.setCachedLocationResponse(token, 'A');
+    await cache.invalidateLocationSlugs(['a']);
+    expect(latestClient().deletes).toEqual([['locations:{a}:body', 'locations:{a}:token']]);
+  });
+
+  it('logs a failed delete, and still drops the other slugs', async () => {
+    const a = await cache.getCachedLocationResponse('a');
+    const b = await cache.getCachedLocationResponse('b');
+    await cache.setCachedLocationResponse(a.token, 'A');
+    await cache.setCachedLocationResponse(b.token, 'B');
+    latestClient().failDeleteOf = 'locations:{a}:body';
+
+    await cache.invalidateLocationSlugs(['a', 'b']);
+
+    expect((await cache.getCachedLocationResponse('b')).value).toBeNull();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('DEL failed'));
+  });
+
+  it('reports a delete that fails during a flush, after trying the rest', async () => {
+    const a = await cache.getCachedLocationResponse('a');
+    const b = await cache.getCachedLocationResponse('b');
+    await cache.setCachedLocationResponse(a.token, 'A');
+    await cache.setCachedLocationResponse(b.token, 'B');
+    latestClient().failDeleteOf = 'locations:{a}:body';
+
+    await expect(cache.flushLocations()).rejects.toThrow('DEL failed');
+    expect((await cache.getCachedLocationResponse('b')).value).toBeNull();
+  });
+
   it('skips the cache without waiting while the client is not connected', async () => {
     await cache.getCachedLocationResponse('x');
     latestClient().status = 'reconnecting';
-    const mget = jest.spyOn(latestClient(), 'mget');
+    const read = jest.spyOn(latestClient(), 'readLocation');
 
     expect(await cache.getCachedLocationResponse('x')).toEqual(BYPASS);
-    expect(mget).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
   });
 
   it('fails open on command errors and never throws', async () => {
@@ -224,9 +273,9 @@ describe('location response cache', () => {
 
   it('bypasses slugs too long to be real', async () => {
     await cache.getCachedLocationResponse('x');
-    const mget = jest.spyOn(latestClient(), 'mget');
+    const read = jest.spyOn(latestClient(), 'readLocation');
     expect(await cache.getCachedLocationResponse('a'.repeat(257))).toEqual(BYPASS);
-    expect(mget).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
   });
 });
 

@@ -263,8 +263,8 @@ const responseExpiry = (response) => {
 
 // Builds the GET /locations-by-slug/:slug response from Postgres, serialized once so a cache hit
 // sends exactly the bytes a miss does. Resolves to { body, expiresAt } (see responseExpiry), or
-// null when no location has this slug. Also used to warm the cache (src/services/cache-warm.js).
-export const buildLocationResponseBySlug = async (slug) => {
+// null when no location has this slug.
+const buildLocationResponseBySlug = async (slug) => {
   const locations = await models.Location.findAll({
     where: { slug },
     include: locationAssociations.include,
@@ -599,7 +599,7 @@ export default {
       const { slug } = req.params;
       const { token, value: cached } = await getCachedLocationResponse(slug);
       if (cached) {
-        res.set('X-Cache', 'HIT').type('json').send(cached);
+        res.set('X-Api-Cache', 'HIT').type('json').send(cached);
         return;
       }
 
@@ -615,7 +615,7 @@ export default {
       }
 
       await setCachedLocationResponse(token, built.body, built.expiresAt);
-      res.set('X-Cache', token ? 'MISS' : 'BYPASS').type('json').send(built.body);
+      res.set('X-Api-Cache', token ? 'MISS' : 'BYPASS').type('json').send(built.body);
     } catch (err) {
       next(err);
     }

@@ -14,34 +14,56 @@
 //    its valid_to, so the caller passes that moment as the entry's expiry.
 //
 // 3. A response read from Postgres before a write commits must never be stored after that
-//    write's invalidation - with no TTL it would then be served until the next edit. Each slug
-//    has a version counter next to its entry. A reader notes the version before querying
-//    Postgres, and stores only if the version is still the same (checked and set in one Lua
-//    script, so atomically). Invalidation bumps the version and then deletes the entry, so a
-//    racing store either lands before the delete or is refused.
+//    write's invalidation - with no TTL it would then be served until the next edit. Each entry
+//    has a token next to it: a random value, never reused. A reader gets the token before
+//    querying Postgres, and stores only if it is still there unchanged. Invalidation and flushing
+//    delete the entry and its token in one DEL, so neither can outlive the other, and a reader
+//    that started earlier holds a token that can never match again. An entry whose token is
+//    missing is deleted rather than served. Reading and storing each run as one Lua script, so
+//    they are atomic too.
 //
-// Keys are `locations:{<slug>}:body` and `locations:{<slug>}:version`. The braces are a hash
-// tag: ElastiCache Serverless is a cluster, and a script may only touch keys in one slot.
+//    A token starts with a short TTL, so requests for made-up slugs can't fill the cache, and
+//    loses it once a response is stored. That also makes flushing safe: a stored entry's token
+//    existed without a break from before its data was read, which is what SCAN needs to be
+//    certain to return it.
+//
+// Keys are `locations:{<slug>}:body` and `locations:{<slug>}:token`. The braces are a hash tag:
+// ElastiCache Serverless is a cluster, and a script or multi-key DEL may only touch one slot.
+import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 import config from '../config';
 
 // Anything longer is not a real slug; don't let arbitrary input become cache keys.
 const MAX_SLUG_LENGTH = 256;
-const KEY_PATTERN = 'locations:*';
+const TOKEN_SUFFIX = ':token';
+const BODY_SUFFIX = ':body';
+const TOKEN_PATTERN = `locations:*${TOKEN_SUFFIX}`;
+// How long a request has to store its response. API Gateway gives up on one after 29 seconds.
+const PENDING_TOKEN_TTL_SECONDS = 60;
 
-const bodyKey = slug => `locations:{${slug}}:body`;
-const versionKey = slug => `locations:{${slug}}:version`;
+const bodyKey = slug => `locations:{${slug}}${BODY_SUFFIX}`;
+const tokenKey = slug => `locations:{${slug}}${TOKEN_SUFFIX}`;
 
-// KEYS[1] body, KEYS[2] version. ARGV[1] the version the caller read, ARGV[2] the body,
+// KEYS[1] body, KEYS[2] token. ARGV[1] a new token to use if there is none, ARGV[2] its TTL in
+// seconds. Returns { body or nil, token }.
+const READ_OR_ISSUE_TOKEN = `
+local token = redis.call('GET', KEYS[2])
+if token then return { redis.call('GET', KEYS[1]), token } end
+redis.call('DEL', KEYS[1])
+redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+return { false, ARGV[1] }
+`;
+
+// KEYS[1] body, KEYS[2] token. ARGV[1] the token the caller was given, ARGV[2] the body,
 // ARGV[3] an absolute expiry in ms or '' for none. Returns 1 if stored.
 const STORE_IF_CURRENT = `
-local current = redis.call('GET', KEYS[2]) or '0'
-if current ~= ARGV[1] then return 0 end
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
 if ARGV[3] ~= '' then
   redis.call('SET', KEYS[1], ARGV[2], 'PXAT', ARGV[3])
 else
   redis.call('SET', KEYS[1], ARGV[2])
 end
+redis.call('PERSIST', KEYS[2])
 return 1
 `;
 
@@ -68,6 +90,7 @@ const getClient = () => {
       enableOfflineQueue: false,
       retryStrategy: times => Math.min(times * 200, 5000),
     });
+    client.defineCommand('readLocation', { numberOfKeys: 2, lua: READ_OR_ISSUE_TOKEN });
     client.defineCommand('storeLocationIfCurrent', { numberOfKeys: 2, lua: STORE_IF_CURRENT });
     // Without a listener ioredis reports every failed reconnect as an unhandled error event.
     client.on('error', err => logError('connection error', err));
@@ -97,8 +120,8 @@ const waitUntilReady = (redis, timeoutMs) => {
 };
 
 // Resolves to a client that can serve commands, or null. Reads never wait for this - a request
-// arriving while the connection is still being set up just skips the cache - but writes to the
-// cache that matter (invalidation, warming) do.
+// arriving while the connection is still being set up just skips the cache - but invalidation
+// and flushing do.
 const readyClient = async () => {
   const redis = getClient();
   if (!redis) {
@@ -129,8 +152,13 @@ export const getCachedLocationResponse = async (slug) => {
     return { token: null, value: null };
   }
   try {
-    const [value, version] = await redis.mget(bodyKey(slug), versionKey(slug));
-    return { token: { slug, version: version || '0' }, value };
+    const [value, id] = await redis.readLocation(
+      bodyKey(slug),
+      tokenKey(slug),
+      randomUUID(),
+      PENDING_TOKEN_TTL_SECONDS,
+    );
+    return { token: { slug, id }, value };
   } catch (err) {
     logError('read failed', err);
     return { token: null, value: null };
@@ -153,8 +181,8 @@ export const setCachedLocationResponse = async (token, value, expiresAt = null) 
   try {
     const stored = await redis.storeLocationIfCurrent(
       bodyKey(token.slug),
-      versionKey(token.slug),
-      token.version,
+      tokenKey(token.slug),
+      token.id,
       value,
       String(expiry),
     );
@@ -162,6 +190,19 @@ export const setCachedLocationResponse = async (token, value, expiresAt = null) 
   } catch (err) {
     logError('write failed', err);
     return false;
+  }
+};
+
+// Deletes [body key, token key] pairs, each pair in a single DEL so it goes together or not at
+// all (rule 3). Not one DEL for everything, because a cluster refuses keys in different slots.
+// Tries every pair, then throws the first error if any failed.
+const dropEntries = async (redis, pairs) => {
+  const pipeline = redis.pipeline();
+  pairs.forEach(pair => pipeline.del(...pair));
+  const results = await pipeline.exec();
+  const failed = results.find(([err]) => err);
+  if (failed) {
+    throw failed[0];
   }
 };
 
@@ -179,29 +220,18 @@ export const invalidateLocationSlugs = async (slugs) => {
     if (!redis) {
       throw new Error(`not connected (${client ? client.status : 'no client'})`);
     }
-    // One command per key, in order: version first, then the entry (rule 3). Separate commands
-    // rather than a multi-key DEL, which a cluster refuses when the keys are in different slots.
-    const pipeline = redis.pipeline();
-    unique.forEach((slug) => {
-      pipeline.incr(versionKey(slug));
-      pipeline.del(bodyKey(slug));
-    });
-    const results = await pipeline.exec();
-    const failed = results.find(([err]) => err);
-    if (failed) {
-      throw failed[0];
-    }
+    await dropEntries(redis, unique.map(slug => [bodyKey(slug), tokenKey(slug)]));
   } catch (err) {
     logError(`invalidation of ${unique.join(', ')} failed; they stay cached until edited again `
       + 'or the cache is flushed', err);
   }
 };
 
-// Removes every cached location response (and version counter). For when something changed that
-// no per-location invalidation can see: a deploy that changes the response, a migration that
-// edits reference data, a write to a table location-cache-invalidation.js doesn't map. Resolves
-// to the number of keys removed; throws if the cache is unreachable, because a caller that asked
-// for a flush needs to know it didn't happen.
+// Removes every cached location response. The fallback for a write to a model
+// location-cache-invalidation.js doesn't map. It looks for tokens rather than entries, because an
+// entry without a token is never served (rule 3). Resolves to the number of tokens found. Throws,
+// for the caller to log, if the cache is unreachable or a delete failed; a failed delete doesn't
+// stop the rest.
 export const flushLocations = async () => {
   const redis = await readyClient();
   if (!redis) {
@@ -209,21 +239,32 @@ export const flushLocations = async () => {
   }
   // SCAN's MATCH and the keys it returns carry the prefix, which ioredis would add again on DEL.
   const prefix = config.cache.keyPrefix;
-  let removed = 0;
+  const pattern = `${prefix}${TOKEN_PATTERN}`;
+  let found = 0;
   let cursor = '0';
+  let firstError = null;
   do {
     // eslint-disable-next-line no-await-in-loop
-    const [next, keys] = await redis.scan(cursor, 'MATCH', `${prefix}${KEY_PATTERN}`, 'COUNT', 500);
+    const [next, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
     cursor = next;
+    found += keys.length;
     if (keys.length) {
-      const pipeline = redis.pipeline();
-      keys.forEach(key => pipeline.unlink(key.slice(prefix.length)));
-      // eslint-disable-next-line no-await-in-loop
-      await pipeline.exec();
-      removed += keys.length;
+      const pairs = keys.map((key) => {
+        const base = key.slice(prefix.length, -TOKEN_SUFFIX.length);
+        return [`${base}${BODY_SUFFIX}`, `${base}${TOKEN_SUFFIX}`];
+      });
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await dropEntries(redis, pairs);
+      } catch (err) {
+        firstError = firstError || err;
+      }
     }
   } while (cursor !== '0');
-  return removed;
+  if (firstError) {
+    throw firstError;
+  }
+  return found;
 };
 
 // Test-only: drops the client so the next call builds one from the current environment.
