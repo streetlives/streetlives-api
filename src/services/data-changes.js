@@ -1,4 +1,5 @@
 import models from '../models';
+import { trackWrite, trackDelete } from './location-cache-invalidation';
 
 const { sequelize } = models;
 const { actionTypes } = models.Metadata;
@@ -6,6 +7,10 @@ const { actionTypes } = models.Metadata;
 const stringifyFieldValue = fieldValue =>
   (typeof fieldValue === 'object' ? JSON.stringify(fieldValue) : fieldValue);
 
+// Every write funnels through the helpers below, which is what lets them tell the response cache
+// which locations changed (trackWrite / trackDelete, src/services/location-cache-invalidation.js).
+// When a caller passes its own transaction the cache is updated when that whole unit of work
+// commits.
 const startTransactionOrUseExisting = (callback, options) => {
   if (options && options.transaction) {
     return callback(options.transaction);
@@ -13,6 +18,8 @@ const startTransactionOrUseExisting = (callback, options) => {
 
   return sequelize.transaction(callback);
 };
+
+const plain = instance => (instance && instance.get ? instance.get({ plain: true }) : instance);
 
 const createMetadataForFields = async ({
   user,
@@ -61,6 +68,8 @@ export const createInstance = async (user, modelCreateFunction, values, options 
       t,
     });
 
+    trackWrite(t, newInstance.constructor, plain(newInstance));
+
     return newInstance;
   }, options);
 
@@ -85,20 +94,61 @@ export const updateInstance = async (user, instance, values, options = {}) =>
       t,
     });
 
+    trackWrite(t, newInstance.constructor, previousValues, plain(newInstance));
+
     return newInstance;
   }, options);
+
+// The columns that tie a row to the location or service it belongs to, most specific first.
+const LINK_FIELDS = ['location_id', 'service_id', 'service_at_location_id', 'organization_id'];
 
 export const destroyInstance = (user, instance, options = {}) =>
   startTransactionOrUseExisting(async (t) => {
     const { metadata = {} } = options;
+    // Recorded like destroyAllInstances' linkField, so the change feed can still place the
+    // delete once the row, and with it the link, is gone.
+    const linkField = LINK_FIELDS.find(fieldName => instance[fieldName]);
 
+    await trackDelete(t, instance.constructor, [plain(instance)]);
     await instance.destroy({ transaction: t });
 
     await instance.createMetadatum({
       resource_id: instance.id,
       last_action_date: metadata.lastUpdated || new Date(),
       last_action_type: actionTypes.delete,
+      field_name: linkField,
+      previous_value: linkField && stringifyFieldValue(instance[linkField]),
       updated_by: user,
       source: metadata.source,
     }, { transaction: t });
+  }, options);
+
+// The bulk counterpart of destroyInstance, for the delete-then-recreate updates: unlike
+// Model.destroy({ where }), it leaves a delete record for every row it removes, so clearing a
+// field shows up in the audit trail. `linkField` names the column tying the rows to their parent
+// (e.g. 'service_id'); it is recorded as field_name, with the parent id as previous_value, so a
+// lookup by parent still finds the delete once the row is gone.
+export const destroyAllInstances = (user, model, where, options = {}) =>
+  startTransactionOrUseExisting(async (t) => {
+    const { metadata = {}, linkField } = options;
+
+    const instances = await model.findAll({ where, transaction: t });
+    if (!instances.length) {
+      return;
+    }
+
+    await trackDelete(t, model, instances.map(plain));
+
+    // By id rather than `where`, so a row added after the lookup is neither deleted nor missed.
+    await model.destroy({ where: { id: instances.map(({ id }) => id) }, transaction: t });
+
+    await Promise.all(instances.map(instance => instance.createMetadatum({
+      resource_id: instance.id,
+      last_action_date: metadata.lastUpdated || new Date(),
+      last_action_type: actionTypes.delete,
+      field_name: linkField,
+      previous_value: linkField && stringifyFieldValue(instance[linkField]),
+      updated_by: user,
+      source: metadata.source,
+    }, { transaction: t })));
   }, options);

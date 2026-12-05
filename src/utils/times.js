@@ -15,6 +15,20 @@ export const getDayOfWeekIntegerFromDate = (date) => {
   return (jsDayOfWeek === 0) ? 7 : jsDayOfWeek;
 };
 
+// YYYY-MM-DD calendar date of `date` in the given IANA timezone.
+export const formatDateOnly = (date, timeZone) => new Intl.DateTimeFormat('en-CA', {
+  timeZone,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+}).format(date);
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// The YYYY-MM-DD date `days` days after the YYYY-MM-DD `date`.
+export const addDaysToDateOnly = (date, days) =>
+  new Date(Date.parse(`${date}T00:00:00Z`) + (days * DAY_MS)).toISOString().slice(0, 10);
+
 export const formatTime = (date, timeZone) => new Intl.DateTimeFormat([], {
   timeZone,
   hour: 'numeric',
@@ -57,4 +71,18 @@ export default {
   getDayOfWeekIntegerFromDate,
   formatTime,
   formatIsoWithTimezone,
+};
+
+// The moment the YYYY-MM-DD `date` begins in the given IANA timezone. Tries each whole-hour UTC
+// offset, which covers New York (the only zone this is used with) across both DST states.
+export const startOfDateInTimeZone = (date, timeZone) => {
+  const utcMidnight = Date.parse(`${date}T00:00:00Z`);
+  for (let offsetHours = -14; offsetHours <= 14; offsetHours += 1) {
+    const candidate = utcMidnight - (offsetHours * 60 * 60 * 1000);
+    if (formatDateOnly(new Date(candidate), timeZone) === date
+      && formatDateOnly(new Date(candidate - 1), timeZone) !== date) {
+      return new Date(candidate);
+    }
+  }
+  return null;
 };

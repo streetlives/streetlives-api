@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import locationSchemas from './validation/locations';
+import config from '../config';
 import models from '../models';
 import { updateInstance, createInstance, destroyInstance } from '../services/data-changes';
 import {
@@ -11,8 +12,12 @@ import { eligibilityParams, documentTypes } from '../services/services';
 import geometry from '../utils/geometry';
 import { parseBoolean } from '../utils/strings';
 import { convertKeyValueArrayToObject } from '../utils/api-params';
-import { formatIsoWithTimezone } from '../utils/times';
-import { NotFoundError, ValidationError } from '../utils/errors';
+import { formatIsoWithTimezone, addDaysToDateOnly, startOfDateInTimeZone } from '../utils/times';
+import { NotFoundError, ValidationError, ServiceUnavailableError } from '../utils/errors';
+import { detectImage } from '../utils/image';
+import { isBase64 } from '../utils/base64';
+import * as photoStorage from '../services/photo-storage';
+import { getCachedLocationResponse, setCachedLocationResponse } from '../services/cache';
 import { redactPii } from '../utils/redact-pii';
 import { getClientIp } from '../utils/request';
 import { parseNaturalLanguageQuery } from './openai';
@@ -26,6 +31,80 @@ const MAX_TAXONOMY_IDS = 200;
 const NL_STREET_ADDRESS_RADIUS_METERS = 1500;
 
 const CLOSURE_EVENT_TYPE = 'CLOSURE';
+
+// The operational columns are not part of the public contract. Kept in one
+// place so the upload response and the association include agree on the shape.
+// Storage internals stay out of the published payload. `url` is the portable
+// representation of where the photo lives; the bucket, key and digest are how
+// this deployment happens to store it, and data modelled on HSDS should not
+// carry one vendor's object layout.
+//
+// The original a photo was cropped from, and the framing of that crop, only
+// exist so a specialist can adjust the crop later. They are served to data
+// entry by GET /location-photos/:locationId/source and never published.
+const PRIVATE_PHOTO_FIELDS = [
+  'location_id', 's3_bucket', 's3_key', 'sha256',
+  'source_s3_key', 'source_content_type', 'source_width', 'source_height', 'crop', 'source_url',
+];
+
+// s3_key cannot be dropped at query level: the virtual `url` declares it as a
+// dependency, so sequelize adds it back to the SELECT and it reappears in the
+// serialized output. source_s3_key is the same for `source_url`, which as a
+// virtual is not in the SELECT to begin with. Excluding the rest still keeps
+// the join's SQL small.
+const PHOTO_QUERY_KEEP = ['s3_key', 'source_s3_key', 'source_url'];
+const PHOTO_QUERY_EXCLUDE = PRIVATE_PHOTO_FIELDS.filter(field => !PHOTO_QUERY_KEEP.includes(field));
+
+/* eslint-disable no-param-reassign */
+// Mutates in place deliberately: the caller holds the nested object inside an
+// already-built plain location, and rebuilding that tree to drop four keys
+// would be worse than saying so here.
+const scrubPhoto = (photo) => {
+  if (!photo) return photo;
+  PRIVATE_PHOTO_FIELDS.forEach((field) => { delete photo[field]; });
+  return photo;
+};
+/* eslint-enable no-param-reassign */
+
+const toPublicPhoto = instance => scrubPhoto(instance.get({ plain: true }));
+
+// Decodes an uploaded image and checks it really is the image it claims to be.
+// `label` names it in errors, since one request can carry two. The size cap is
+// checked by the caller, which knows the whole request's total.
+const decodePhoto = (data, contentType, label) => {
+  if (!isBase64(data)) {
+    throw new ValidationError(`${label} data must be base64 with padding`);
+  }
+
+  const body = Buffer.from(data, 'base64');
+  if (body.length === 0) {
+    throw new ValidationError(`Uploaded ${label.toLowerCase()} is empty`);
+  }
+
+  // The declared type is not trusted: these bytes end up on a public CDN
+  // under whatever type we record, so an `image/png` label on an SVG or an
+  // HTML document would become stored XSS on the CDN domain.
+  const detected = detectImage(body);
+  if (!detected) {
+    throw new ValidationError('Unrecognized image data');
+  }
+  if (detected.contentType !== contentType) {
+    const message = `Declared content type ${contentType} does not match `
+      + `the uploaded ${label.toLowerCase()} (${detected.contentType})`;
+    throw new ValidationError(message);
+  }
+
+  return { body, ...detected, sha256: photoStorage.hashPhoto(body) };
+};
+
+// Writes a decoded image to storage and resolves to its key.
+const storePhoto = async (locationId, { body, contentType, sha256 }) => {
+  const key = photoStorage.buildObjectKey({ locationId, sha256, contentType });
+  await photoStorage.putPhoto({
+    key, body, contentType, locationId, sha256,
+  });
+  return key;
+};
 
 const isLocationClosed = (eventRelatedInfos) => {
   if (!eventRelatedInfos) {
@@ -47,6 +126,13 @@ const locationAssociations = {
     models.AccessibilityForDisabilities,
     models.EventRelatedInfo,
     models.Streetview,
+    {
+      model: models.LocationPhoto,
+      // Operational columns stay off a public response, and leaving them out
+      // keeps this join's SQL small - locationAssociations is split from
+      // serviceAssociations to stay under the RDS Proxy pinning threshold.
+      attributes: { exclude: PHOTO_QUERY_EXCLUDE },
+    },
   ],
 };
 const serviceAssociations = {
@@ -64,7 +150,7 @@ const serviceAssociations = {
       through: { attributes: [] },
     },
     models.RegularSchedule,
-    models.HolidaySchedule,
+    models.HolidaySchedule.notExpiredInclude(),
     {
       model: models.Language,
       through: { attributes: [] },
@@ -113,6 +199,8 @@ async function handleGetInfoResponse(location, locationWithServices, excludeMeta
 
   const address = addresses[0];
 
+  scrubPhoto(unchangedProps.LocationPhoto);
+
   const responseData = {
     ...unchangedProps,
     additionalInfo,
@@ -157,6 +245,53 @@ async function handleGetInfoResponse(location, locationWithServices, excludeMeta
     closed,
   };
 }
+
+// When a /locations-by-slug response stops being right without any write: a holiday schedule
+// is left out of it from the day after its valid_to (HolidaySchedule.notExpiredInclude, New York
+// time), so the response expires at the start of that day. Null when nothing in it expires.
+const responseExpiry = (response) => {
+  const validTos = (response.Services || [])
+    .flatMap(service => service.HolidaySchedules || [])
+    .map(schedule => schedule.valid_to)
+    .filter(Boolean)
+    .sort();
+  if (!validTos.length) {
+    return null;
+  }
+  return startOfDateInTimeZone(addDaysToDateOnly(validTos[0], 1), 'America/New_York');
+};
+
+// Builds the GET /locations-by-slug/:slug response from Postgres, serialized once so a cache hit
+// sends exactly the bytes a miss does. Resolves to { body, expiresAt } (see responseExpiry), or
+// null when no location has this slug.
+const buildLocationResponseBySlug = async (slug) => {
+  const locations = await models.Location.findAll({
+    where: { slug },
+    include: locationAssociations.include,
+    attributes: getNeighborhoodAttributeSubquery.attributes,
+  });
+
+  if (!locations.length) {
+    return null;
+  }
+
+  const location = locations[0];
+
+  const locationWithServices = await models.Location.findByPk(
+    location.id,
+    {
+      include: [{
+        model: models.Service,
+        through: { attributes: [] },
+        include: serviceAssociations.include,
+      }],
+      attributes: ['id'],
+    },
+  );
+
+  const response = await handleGetInfoResponse(location, locationWithServices, true);
+  return { body: JSON.stringify(response), expiresAt: responseExpiry(response) };
+};
 
 export default {
   find: async (req, res, next) => {
@@ -457,35 +592,30 @@ export default {
     try {
       await Joi.validate(req, locationSchemas.getInfoBySlug, { allowUnknown: true });
 
-      const locations = await models.Location.findAll({
-        where: {
-          slug: req.params.slug,
-        },
-        include: locationAssociations.include,
-        attributes: getNeighborhoodAttributeSubquery.attributes,
-      });
+      // Cache-aside (src/services/cache.js). The lookup happens before Postgres is queried,
+      // which is what keeps a write committing meanwhile from leaving this response cached.
+      // Only 200s are stored: a 404 sends yourpeer on to /location-slug-redirects, and caching
+      // misses would let anyone fill the cache with made-up slugs.
+      const { slug } = req.params;
+      const { token, value: cached } = await getCachedLocationResponse(slug);
+      if (cached) {
+        res.set('X-Api-Cache', 'HIT').type('json').send(cached);
+        return;
+      }
 
-      if (!locations.length) {
+      const built = await buildLocationResponseBySlug(slug);
+      if (!built) {
         res.status(404).send({ status: 404 });
         return;
       }
 
-      const location = locations[0];
+      if (!config.cache.enabled) {
+        res.type('json').send(built.body);
+        return;
+      }
 
-      const locationWithServices = await models.Location.findByPk(
-        location.id,
-        {
-          include: [{
-            model: models.Service,
-            through: { attributes: [] },
-            include: serviceAssociations.include,
-          }],
-          attributes: ['id'],
-        },
-      );
-
-      const getInfoResponse = await handleGetInfoResponse(location, locationWithServices, true);
-      res.send(getInfoResponse);
+      await setCachedLocationResponse(token, built.body, built.expiresAt);
+      res.set('X-Api-Cache', token ? 'MISS' : 'BYPASS').type('json').send(built.body);
     } catch (err) {
       next(err);
     }
@@ -567,7 +697,7 @@ export default {
   },
 
   update: async (req, res, next) => {
-    const updateLocation = (location, updateParams, metadata, transaction) => {
+    const updateLocation = async (location, updateParams, metadata, transaction) => {
       const locationUpdate = {};
       if (updateParams.name != null) { locationUpdate.name = updateParams.name; }
       if (updateParams.streetview_url != null) {
@@ -584,6 +714,18 @@ export default {
         locationUpdate.position = geometry.createPoint(longitude, latitude);
       }
       if (updateParams.organizationId != null) {
+        // Reassigning the location to another organization. Whether the caller
+        // may do so at all is settled by dataEntryAuth, which checks both the
+        // current and the target organization against their scope; here we only
+        // confirm the target exists, so an unknown id is a 404 rather than a
+        // foreign key violation surfacing as a 500.
+        const targetOrganization = await models.Organization.findByPk(
+          updateParams.organizationId,
+          { attributes: ['id'], transaction },
+        );
+        if (!targetOrganization) {
+          throw new NotFoundError('Organization not found');
+        }
         locationUpdate.organization_id = updateParams.organizationId;
       }
 
@@ -806,6 +948,190 @@ export default {
       res.sendStatus(201);
     } catch (err) {
       next(err);
+    }
+  },
+
+  setPhoto: async (req, res, next) => {
+    try {
+      await Joi.validate(req, locationSchemas.setPhoto, { allowUnknown: true });
+
+      if (!photoStorage.isConfigured()) {
+        throw new ServiceUnavailableError('Location photo storage is not configured');
+      }
+
+      const { locationId } = req.params;
+      const {
+        contentType, data, filename, metadata, source, crop,
+      } = req.body;
+
+      const location = await models.Location.findByPk(locationId);
+      if (!location) {
+        throw new NotFoundError('Location not found');
+      }
+
+      const photo = decodePhoto(data, contentType, 'Image');
+      const original = source ? decodePhoto(source.data, source.contentType, 'Source image') : null;
+
+      // Read per request, not captured at import, so an operator lowering
+      // LOCATION_PHOTO_MAX_BYTES actually takes effect. The photo and its
+      // original share one budget because they share one request, and the
+      // request is what Lambda's payload limit bounds.
+      const { maxBytes } = config.locationPhotos;
+      const total = photo.body.length + (original ? original.body.length : 0);
+      if (total > maxBytes) {
+        const message = original
+          ? `Uploaded image and source image together exceed the ${maxBytes} byte limit`
+          : `Uploaded image exceeds the ${maxBytes} byte limit`;
+        throw new ValidationError(message);
+      }
+
+      // S3 first, then the database. A rollback after a successful write leaks
+      // an unreferenced object, which is invisible and cheap; the other order
+      // can commit a row pointing at an object that does not exist, which is a
+      // broken image on the public site.
+      const key = await storePhoto(locationId, photo);
+      // An old photo being re-cropped has itself as its original, so this can
+      // be the key of the photo it replaces. Storing it again is harmless: the
+      // key is a digest, so the bytes are the same.
+      const sourceKey = original ? await storePhoto(locationId, original) : null;
+
+      const values = {
+        s3_bucket: photoStorage.getBucketName(),
+        s3_key: key,
+        content_type: photo.contentType,
+        byte_size: photo.body.length,
+        width: photo.width,
+        height: photo.height,
+        original_filename: filename || null,
+        sha256: photo.sha256,
+        // A photo uploaded without its original has nothing to re-crop from,
+        // so an original and framing left over from the previous one would
+        // describe some other image.
+        source_s3_key: sourceKey,
+        source_content_type: original ? original.contentType : null,
+        source_width: original ? original.width : null,
+        source_height: original ? original.height : null,
+        crop: original && crop ? crop : null,
+      };
+
+      let previousKeys = [];
+      let saved = null;
+
+      await models.sequelize.transaction(async (t) => {
+        // Lock the parent location for the rest of the transaction: without it
+        // two concurrent uploads both find no row and both insert, and the
+        // loser hits the location_id unique constraint instead of updating.
+        await models.Location.findByPk(locationId, {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+
+        const existing = await models.LocationPhoto.findOne({
+          where: { location_id: locationId },
+          transaction: t,
+        });
+
+        if (existing) {
+          previousKeys = [existing.s3_key, existing.source_s3_key];
+          saved = await updateInstance(req.user, existing, values, { metadata, transaction: t });
+        } else {
+          saved = await createInstance(
+            req.user,
+            models.LocationPhoto.create.bind(models.LocationPhoto),
+            { location_id: locationId, ...values },
+            { metadata, transaction: t },
+          );
+        }
+      });
+
+      // Only after the commit, and only objects the new row no longer points
+      // at: re-uploading identical bytes produces the same key, and a re-crop
+      // can keep the original or turn the old photo into the new original.
+      // Deleting any of those would leave the surviving row pointing at nothing.
+      const keptKeys = [key, sourceKey];
+      await Promise.all([...new Set(previousKeys)]
+        .filter(previous => previous && !keptKeys.includes(previous))
+        .map(previous => photoStorage.deletePhoto(previous)));
+
+      const result = saved || await models.LocationPhoto.findOne({
+        where: { location_id: locationId },
+      });
+
+      return res.status(200).send(toPublicPhoto(result));
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  // What the cropper needs to reopen a saved photo where it was left. Behind
+  // data-entry auth rather than on the public payload: the original can show
+  // whatever the crop deliberately left out. A photo saved before originals
+  // were kept answers nulls, and the client re-crops the photo itself.
+  getPhotoSource: async (req, res, next) => {
+    try {
+      await Joi.validate(req, locationSchemas.getPhotoSource, { allowUnknown: true });
+
+      const { locationId } = req.params;
+
+      const location = await models.Location.findByPk(locationId);
+      if (!location) {
+        throw new NotFoundError('Location not found');
+      }
+
+      const photo = await models.LocationPhoto.findOne({
+        where: { location_id: locationId },
+      });
+
+      return res.status(200).send({
+        source_url: (photo && photo.source_url) || null,
+        crop: (photo && photo.source_url && photo.crop) || null,
+      });
+    } catch (err) {
+      return next(err);
+    }
+  },
+
+  deletePhoto: async (req, res, next) => {
+    try {
+      await Joi.validate(req, locationSchemas.deletePhoto, { allowUnknown: true });
+
+      if (!photoStorage.isConfigured()) {
+        throw new ServiceUnavailableError('Location photo storage is not configured');
+      }
+
+      const { locationId } = req.params;
+
+      const location = await models.Location.findByPk(locationId);
+      if (!location) {
+        throw new NotFoundError('Location not found');
+      }
+
+      let removedKeys = [];
+
+      await models.sequelize.transaction(async (t) => {
+        await models.Location.findByPk(locationId, {
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+
+        const existing = await models.LocationPhoto.findOne({
+          where: { location_id: locationId },
+          transaction: t,
+        });
+
+        // No photo is not an error: the delete is idempotent, matching how
+        // `streetview: null` behaves on a location with no override.
+        if (!existing) return;
+
+        removedKeys = [...new Set([existing.s3_key, existing.source_s3_key])].filter(Boolean);
+        await destroyInstance(req.user, existing, { transaction: t });
+      });
+
+      await Promise.all(removedKeys.map(removed => photoStorage.deletePhoto(removed)));
+
+      return res.sendStatus(204);
+    } catch (err) {
+      return next(err);
     }
   },
 };

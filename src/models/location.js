@@ -1,6 +1,12 @@
 import assert from 'assert';
 import { SORT_ORDER } from '../controllers/sort-by';
-import { getDayOfWeekIntegerFromDate, formatTime } from '../utils/times';
+import {
+  getDayOfWeekIntegerFromDate,
+  formatTime,
+  formatDateOnly,
+  addDaysToDateOnly,
+} from '../utils/times';
+import scheduleSql from '../utils/schedule-sql';
 
 // Escape regex metacharacters so user-supplied search text can be safely
 // interpolated into POSIX regular-expression (Op.iRegexp) conditions.
@@ -112,6 +118,7 @@ module.exports = (sequelize, DataTypes, Op) => {
     Location.hasMany(models.ErrorReport, { foreignKey: 'location_id' });
     Location.hasMany(models.LocationSlugRedirect, { foreignKey: 'location_id' });
     Location.hasOne(models.Streetview, { foreignKey: 'location_id' });
+    Location.hasOne(models.LocationPhoto, { foreignKey: 'location_id' });
 
     // Can't just set defaultScope on the initial model definition:
     // https://github.com/sequelize/sequelize/issues/6245.
@@ -210,22 +217,26 @@ module.exports = (sequelize, DataTypes, Op) => {
   }
 };
 
+  const { getOpenSql } = scheduleSql(value => sequelize.escape(value));
+
   const getOpeningHoursCondition = (openAt, occasion) => {
     // For now, all opening hours are assumed to be in New York time (EST/DST depending on date).
     // Once we have locations elsewhere, the Google Time Zone API can give us a TZ per position
     // (or we just store the timezone with the hours).
     const openingHoursTimezone = 'America/New_York';
 
-    const weekday = getDayOfWeekIntegerFromDate(openAt);
+    // Take the weekday from the New York date, not UTC, so late evenings count as the same day.
+    const date = formatDateOnly(openAt, openingHoursTimezone);
+    const weekday = getDayOfWeekIntegerFromDate(new Date(`${date}T00:00:00Z`));
     const timeOfDay = formatTime(openAt, openingHoursTimezone);
 
     if (occasion) {
       return {
+        [Op.and]: [sequelize.where(
+          sequelize.literal(getOpenSql('"Services->HolidaySchedules"', date, timeOfDay)),
+          true,
+        )],
         '$Services.HolidaySchedules.occasion$': occasion,
-        '$Services.HolidaySchedules.weekday$': weekday,
-        '$Services.HolidaySchedules.opens_at$': { [Op.lte]: timeOfDay },
-        '$Services.HolidaySchedules.closes_at$': { [Op.gt]: timeOfDay },
-        '$Services.HolidaySchedules.closed$': { [Op.or]: [false, null] },
       };
     }
 
@@ -496,6 +507,11 @@ module.exports = (sequelize, DataTypes, Op) => {
       havingConditions.push(getTaxonomySpecificAttributesCondition(taxonomySpecificAttributes));
     }
 
+    // An openAt search asks about that date, so keep schedules still valid on it, or on the day
+    // before, whose overnight hours can run into it.
+    const holidayScheduleInclude = sequelize.models.HolidaySchedule.notExpiredInclude(openAt &&
+      addDaysToDateOnly(formatDateOnly(openAt, 'America/New_York'), -1));
+
     async function findAll(_whereConditions) {
       return Location.findAll({
         ...queryProps,
@@ -528,7 +544,7 @@ module.exports = (sequelize, DataTypes, Op) => {
               sequelize.models.Taxonomy,
               ...(areRequiredDocsSpecified ? [sequelize.models.RequiredDocument] : []),
               ...((openAt && !occasion) ? [sequelize.models.RegularSchedule] : []),
-              ...(occasion ? [sequelize.models.HolidaySchedule] : []),
+              ...(occasion ? [holidayScheduleInclude] : []),
               ...(servesZipcode ? [sequelize.models.ServiceArea] : []),
               ...(shouldJoinEligibilities ? [{
                 model: sequelize.models.Eligibility,
@@ -812,7 +828,7 @@ module.exports = (sequelize, DataTypes, Op) => {
       {
         model: sequelize.models.Service,
         include: [
-          sequelize.models.HolidaySchedule,
+          sequelize.models.HolidaySchedule.notExpiredInclude(),
         ],
       },
     ] : [
@@ -823,7 +839,7 @@ module.exports = (sequelize, DataTypes, Op) => {
         include: [
           sequelize.models.Taxonomy,
           sequelize.models.RequiredDocument,
-          sequelize.models.HolidaySchedule,
+          sequelize.models.HolidaySchedule.notExpiredInclude(),
         ],
       },
       sequelize.models.Phone,
