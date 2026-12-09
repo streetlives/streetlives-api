@@ -1,5 +1,4 @@
 import awsServerlessExpress from 'aws-serverless-express';
-import app from './app';
 
 const binaryMimeTypes = [
   'application/javascript',
@@ -20,6 +19,124 @@ const binaryMimeTypes = [
   'text/text',
   'text/xml',
 ];
-const server = awsServerlessExpress.createServer(app, null, binaryMimeTypes);
 
-exports.handler = (event, context) => awsServerlessExpress.proxy(server, event, context);
+// `src/config.js` captures the database environment at import time, so this
+// module may not import `src/app` (and transitively the config) until any
+// Secrets Manager bootstrap below has populated process.env. That is why the
+// server is created lazily inside the handler rather than at module top level,
+// and why the SDK client is loaded with require() rather than imported: the
+// SDK never loads at all for deployments that do not opt in.
+//
+// The two state caches are per execution environment (per Lambda container):
+// - secretPromise holds the in-flight load, so concurrent invocations during a
+//   cold start share one Secrets Manager call, and on success it stays
+//   resolved as the cached state; a failure is cleared so the next invocation
+//   can retry.
+// - server is the aws-serverless-express server, created once per environment.
+let secretPromise = null;
+let server = null;
+
+// A Secrets Manager load or an otherwise unhandled bootstrap failure becomes
+// this response rather than an unhandled rejection Lambda would log as an
+// unattributable crash. Failures are not cached (loadSecret clears the
+// in-flight promise on error), so the next invocation retries the load.
+const errorResponse = secretArn => ({
+  statusCode: 500,
+  // API Gateway proxy-integration shape: a JSON string body. The ARN is
+  // configuration, not secret material, so naming it is safe and makes the
+  // failure actionable without a CloudWatch logs trip.
+  body: JSON.stringify({
+    error: 'InternalServerError',
+    message: 'Database credentials could not be loaded',
+    secretArn: secretArn || null,
+  }),
+});
+
+// An RDS-managed Secrets Manager secret is a JSON document whose `username`
+// and `password` members are the database credentials. DATABASE_HOST is
+// deliberately not taken from the secret: it stays exactly as configured in
+// the environment (the RDS Proxy endpoint).
+//
+// The names double as the error class logged on failure. The Error *message*
+// is never logged: V8's JSON parse errors quote a fragment of the input, and
+// a fragment of a secret is secret material.
+const invalidSecretError = (name) => {
+  const err = new Error(name);
+  err.name = name;
+  return err;
+};
+
+const applySecret = (secretString) => {
+  let secret;
+  try {
+    secret = JSON.parse(secretString);
+  } catch (err) {
+    throw invalidSecretError('InvalidSecretJson');
+  }
+
+  const { username, password } = secret || {};
+  if (typeof username !== 'string' || username.length === 0
+    || typeof password !== 'string' || password.length === 0) {
+    // Fail closed: a secret without usable credentials must never half-apply.
+    throw invalidSecretError('InvalidSecretCredentials');
+  }
+
+  // Existing environment variables win, so deployments that already pass
+  // DATABASE_USER/DATABASE_PASSWORD keep behaving exactly as before.
+  if (process.env.DATABASE_USER === undefined) process.env.DATABASE_USER = username;
+  if (process.env.DATABASE_PASSWORD === undefined) process.env.DATABASE_PASSWORD = password;
+};
+
+// Lazily resolve (and memoize) the per-environment secret load. Concurrent
+// invocations share the in-flight promise; only a successful load is cached,
+// so a failed one is retried on the next invocation.
+const loadSecret = (secretArn) => {
+  if (!secretPromise) {
+    secretPromise = (async () => {
+      /* eslint-disable global-require, import/no-unresolved */
+      const { SecretsManagerClient, GetSecretValueCommand } =
+        require('@aws-sdk/client-secrets-manager');
+      /* eslint-enable global-require, import/no-unresolved */
+      const client = new SecretsManagerClient({});
+      const response = await client.send(new GetSecretValueCommand({ SecretId: secretArn }));
+      const secretString = response && response.SecretString;
+      if (typeof secretString !== 'string' || secretString.length === 0) {
+        // A binary-only secret is not a shape this handler knows how to apply.
+        throw invalidSecretError('SecretHasNoSecretString');
+      }
+      applySecret(secretString);
+    })().catch((err) => {
+      // Drop the cache entry on failure so the next invocation retries rather
+      // than serving 500s forever. Log only the ARN and the error class -
+      // SDK error messages and metadata are not assumed safe to log.
+      secretPromise = null;
+      /* eslint-disable no-console */
+      console.error(`lambda: database secret ${secretArn} could not be loaded: ${err.name}`);
+      /* eslint-enable no-console */
+      throw err;
+    });
+  }
+  return secretPromise;
+};
+
+const createServer = () => {
+  if (!server) {
+    // Imported here, not at the top, so the config's import-time env capture
+    // happens after the secret (if any) has been applied.
+    /* eslint-disable global-require, import/no-unresolved */
+    const app = require('./app').default;
+    /* eslint-enable global-require, import/no-unresolved */
+    server = awsServerlessExpress.createServer(app, null, binaryMimeTypes);
+  }
+  return server;
+};
+
+exports.handler = async (event, context) => {
+  const secretArn = process.env.DATABASE_SECRET_ARN;
+  try {
+    if (secretArn) await loadSecret(secretArn);
+    return awsServerlessExpress.proxy(createServer(), event, context);
+  } catch (err) {
+    return errorResponse(secretArn);
+  }
+};
