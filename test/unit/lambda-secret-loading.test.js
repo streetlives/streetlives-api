@@ -204,12 +204,14 @@ describe('lambda handler with DATABASE_SECRET_ARN set', () => {
     expect(process.env.DATABASE_PASSWORD).toBe(undefined);
     // ...and no server was created, so nothing downstream ran.
     expect(mockProxy).not.toHaveBeenCalled();
-    // The log names the ARN and the error class only. A JSON parse error's
-    // message would quote a fragment of the secret, so the message is never
-    // logged - and the test secret's material must not be in there either.
+    // The log names the error class only: CodeQL taints every
+    // process.env-derived value (the ARN included) as sensitive for logging,
+    // and the ARN is already in the 500 body, the function env config, and
+    // CloudTrail. A JSON parse error's message would quote a fragment of
+    // the secret, so the message is never logged - and the test secret's
+    // material must not be in there either.
     expect(consoleError).toHaveBeenCalledTimes(1);
     const logged = consoleError.mock.calls[0][0];
-    expect(logged).toContain(SECRET_ARN);
     expect(logged).toContain(errorName);
     expect(logged).not.toContain('dbpass');
     expect(logged).not.toContain('dbuser');
@@ -249,10 +251,10 @@ describe('lambda handler with DATABASE_SECRET_ARN set', () => {
     expect(failed.statusCode).toBe(500);
     expect(JSON.parse(failed.body).secretArn).toBe(SECRET_ARN);
     expect(mockSend).toHaveBeenCalledTimes(1);
-    // The failure log names the ARN and the error class, never secret
-    // material or the SDK's response.
+    // The failure log names the error class only - never the ARN (CodeQL
+    // taints process.env values in logs), never secret material or the
+    // SDK's response. The 500 body keeps the ARN for attribution.
     expect(consoleError).toHaveBeenCalledTimes(1);
-    expect(consoleError.mock.calls[0][0]).toContain(SECRET_ARN);
     expect(consoleError.mock.calls[0][0]).toContain('ThrottlingException');
     expect(consoleError.mock.calls[0][0]).not.toContain('s3cret');
     consoleError.mockRestore();

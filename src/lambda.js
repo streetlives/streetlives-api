@@ -107,11 +107,13 @@ const loadSecret = (secretArn) => {
       applySecret(secretString);
     })().catch((err) => {
       // Drop the cache entry on failure so the next invocation retries rather
-      // than serving 500s forever. Log only the ARN and the error class -
-      // SDK error messages and metadata are not assumed safe to log.
+      // than serving 500s forever. Log only the error class: CodeQL treats any
+      // process.env-derived value (DATABASE_SECRET_ARN included) as sensitive
+      // for logging, and the ARN is already available in the 500 response
+      // body, the function's environment configuration, and CloudTrail.
       secretPromise = null;
       /* eslint-disable no-console */
-      console.error(`lambda: database secret ${secretArn} could not be loaded: ${err.name}`);
+      console.error(`lambda: database secret could not be loaded: ${err.name}`);
       /* eslint-enable no-console */
       throw err;
     });
