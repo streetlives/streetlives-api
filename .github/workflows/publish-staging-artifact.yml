@@ -1,0 +1,209 @@
+name: Publish staging artifact (publish only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm-account:
+        description: Type the AWS account id the artifact will be published to. Required as a guard against a misconfigured role.
+        required: true
+
+concurrency:
+  # One publish at a time: concurrent uploads could interleave manifest and
+  # package writes for the same commit.
+  group: publish-staging-artifact
+  cancel-in-progress: false
+
+permissions:
+  # The AWS role is assumed via OIDC; the GitHub token needs nothing beyond
+  # reading the repository.
+  contents: read
+
+jobs:
+  publish:
+    # The STAGING_ARTIFACTS environment (protected: develop-only branches,
+    # required reviewers) is what makes the publisher role assumable at all.
+    # Its AWS role can only put objects under streetlives-api/* in the
+    # artifact bucket - it cannot deploy, invoke, or delete anything.
+    runs-on: ubuntu-latest
+    environment: STAGING_ARTIFACTS
+    env:
+      # Everything below is non-secret configuration; the role's own policy
+      # (streetlives-infra, lib/github-deploy-stack.ts) is the real boundary.
+      ARTIFACT_BUCKET: staging-streetlives-api-artifacts
+      ARTIFACT_PREFIX: streetlives-api/
+      AWS_REGION: us-east-1
+      TARGET_ACCOUNT: '804253134887'
+
+    steps:
+      - name: Check the dispatch is from develop
+        if: github.ref != 'refs/heads/develop'
+        run: |
+          echo "::error::Publishing is only allowed from develop (ref: ${GITHUB_REF})." >&2
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The tip check below compares the dispatched SHA against develop's
+          # remote tip, so a shallow clone suffices for the build.
+          fetch-depth: 1
+
+      - name: Check the dispatch is for the tip of develop
+        run: |
+          set -euo pipefail
+          tip="$(git ls-remote origin refs/heads/develop | awk '{print $1}')"
+          if [ "$tip" != "${{ github.sha }}" ]; then
+            echo "::error::develop has moved on (tip $tip, dispatched ${{ github.sha }})." >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Everything up to here runs without any AWS credentials: the build
+      # cannot touch the account, and credentials arrive only after the
+      # package has been validated.
+      - name: Build and validate the package
+        run: |
+          set -euo pipefail
+          npm run clean
+          npm run build
+
+          # Stage a production-only dependency tree, then package. This
+          # mirrors what the legacy deploy scripts build, without running
+          # any of their upload/update/delete steps.
+          rm -rf dist.zip prod-stage
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          mkdir -p prod-stage
+          cp -r dist/. prod-stage/
+          cp -r node_modules/. prod-stage/node_modules/
+          cd prod-stage
+          zip -qr ../dist.zip .
+          cd ..
+
+          # The package must contain exactly the runtime surface: the
+          # handler at the root, dependencies, and the RDS trust bundle the
+          # TLS helper resolves from dist.
+          test -f prod-stage/lambda.js
+          test -f prod-stage/certs/rds-us-east-1-bundle.pem
+          test -d prod-stage/node_modules/aws-serverless-express
+          if unzip -l dist.zip | grep -Eiq '\.env($|\.)|credentials|\.pem\.key'; then
+            echo "::error::Package contains a forbidden file (env/credentials/key)." >&2
+            exit 1
+          fi
+          # Lambda's limit is 250 MB unzipped; fail before uploading if the
+          # staged tree exceeds it (the zip is smaller, so the zip alone
+          # proves nothing).
+          unzipped_mb="$(du -sm prod-stage | cut -f1)"
+          if [ "$unzipped_mb" -gt 240 ]; then
+            echo "::error::Package is ${unzipped_mb} MB unzipped (Lambda's limit is 250 MB)." >&2
+            exit 1
+          fi
+          sha256sum dist.zip > dist.zip.sha256
+
+      - name: Record the manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          key="${{ env.ARTIFACT_PREFIX }}${sha}-${{ github.run_id }}-${{ github.run_attempt }}.zip"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          cat > manifest.json <<EOF
+          {
+            "component": "streetlives-api",
+            "sourceCommit": "${sha}",
+            "workflowRunId": ${{ github.run_id }},
+            "workflowRunAttempt": ${{ github.run_attempt }},
+            "builtWithNode": "24",
+            "zipSha256": "$(cut -d' ' -f1 dist.zip.sha256)",
+            "s3Bucket": "${{ env.ARTIFACT_BUCKET }}",
+            "s3Key": "${key}",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cat manifest.json
+
+      - name: Configure AWS credentials (publish-only role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::804253134887:role/streetlives-api-github-artifact-publisher
+          aws-region: us-east-1
+          # The role's trust also pins repository_id and the environment
+          # subject; the account check below fails the run if the ARN above
+          # ever resolves to some other account's role.
+          audience: sts.amazonaws.com
+
+      - name: Guard the identity
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          if [ "$account" != "${{ env.TARGET_ACCOUNT }}" ]; then
+            echo "::error::Refusing to publish: authenticated as account $account." >&2
+            exit 1
+          fi
+          confirmed="${{ github.event.inputs.confirm-account }}"
+          if [ "$confirmed" != "${{ env.TARGET_ACCOUNT }}" ]; then
+            echo "::error::confirm-account input ($confirmed) does not match the target account." >&2
+            exit 1
+          fi
+
+      - name: Publish the package and manifest
+        run: |
+          set -euo pipefail
+          key="${{ steps.manifest.outputs.key }}"
+          aws s3api put-object \
+            --bucket "${{ env.ARTIFACT_BUCKET }}" \
+            --key "$key" \
+            --body dist.zip \
+            --metadata "sha256=$(cut -d' ' -f1 dist.zip.sha256),source-commit=${{ steps.manifest.outputs.sha }}" \
+            --query VersionId --output text | tee version-id.txt
+          manifest_key="${key%.zip}.manifest.json"
+          aws s3api put-object \
+            --bucket "${{ env.ARTIFACT_BUCKET }}" \
+            --key "$manifest_key" \
+            --body manifest.json \
+            --content-type application/json \
+            --query VersionId --output text | tee version-id-manifest.txt
+
+      - name: Verify the published object
+        run: |
+          set -euo pipefail
+          key="${{ steps.manifest.outputs.key }}"
+          version="$(cat version-id.txt)"
+          metadata="$(aws s3api head-object \
+            --bucket "${{ env.ARTIFACT_BUCKET }}" \
+            --key "$key" \
+            --version-id "$version" \
+            --query Metadata --output json)"
+          echo "$metadata"
+          # The object's recorded sha256 must equal the local file's.
+          remote_sha="$(node -e "console.log(JSON.parse(process.argv[1]).sha256)" "$metadata")"
+          local_sha="$(cut -d' ' -f1 dist.zip.sha256)"
+          if [ "$remote_sha" != "$local_sha" ]; then
+            echo "::error::Checksum mismatch between dist.zip and the published object." >&2
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Staging artifact published"
+            echo ""
+            echo "- Commit: \`${{ steps.manifest.outputs.sha }}\`"
+            echo "- Bucket: \`${{ env.ARTIFACT_BUCKET }}\`"
+            echo "- Key: \`${{ steps.manifest.outputs.key }}\`"
+            echo "- Object version: \`$(cat version-id.txt 2>/dev/null || echo not recorded)\`"
+            echo "- SHA-256: \`$(cut -d' ' -f1 dist.zip.sha256 2>/dev/null || echo unknown)\`"
+            echo ""
+            echo "Publishing deploys nothing. To release this artifact, open a"
+            echo "streetlives-infra PR that points \`staging-streetlives-api\` at"
+            echo "this exact object version."
+          } >> "$GITHUB_STEP_SUMMARY"
