@@ -60,6 +60,7 @@ All configuration options can be passed to the server using environment variable
 * `DATABASE_PASSWORD` - The password used to connect to the database
 * `DATABASE_CLIENT_MIN_MESSAGES` - Postgres `client_min_messages` level. Keep as `ignore` with RDS Proxy to avoid connection pinning from session-level `SET` commands (Default: `ignore`)
 * `DATABASE_KEEP_DEFAULT_TIMEZONE` - When `true`, sequelize will not issue `SET TIME ZONE ...` per connection, which avoids RDS Proxy session pinning (Default: `true`)
+* `DATABASE_SECRET_ARN` - Lambda only. When set, `DATABASE_USER`/`DATABASE_PASSWORD` are loaded from this [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/intro.html) secret (RDS-managed JSON: `username` and `password`) at cold start. Existing `DATABASE_USER`/`DATABASE_PASSWORD` env vars, if set, take precedence. `DATABASE_HOST` is never taken from the secret. Unset behaves exactly as before
 * `CHANGE_FEED_ALLOWED_CLIENT_IDS` - Comma-separated Cognito app client ids allowed to read the [change feed](#change-feed--what-changed-and-who-changed-it). Unset allows nobody
 * `CHANGE_FEED_SETTLE_SECONDS` - How many of the newest seconds the change feed holds back for transactions still committing (Default: 120)
 
