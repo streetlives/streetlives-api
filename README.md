@@ -60,6 +60,7 @@ All configuration options can be passed to the server using environment variable
 * `DATABASE_PASSWORD` - The password used to connect to the database
 * `DATABASE_CLIENT_MIN_MESSAGES` - Postgres `client_min_messages` level. Keep as `ignore` with RDS Proxy to avoid connection pinning from session-level `SET` commands (Default: `ignore`)
 * `DATABASE_KEEP_DEFAULT_TIMEZONE` - When `true`, sequelize will not issue `SET TIME ZONE ...` per connection, which avoids RDS Proxy session pinning (Default: `true`)
+* `DATABASE_SECRET_ARN` - Lambda only. When set, `DATABASE_USER`/`DATABASE_PASSWORD` are loaded from this [Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/intro.html) secret (RDS-managed JSON: `username` and `password`) at cold start. Existing `DATABASE_USER`/`DATABASE_PASSWORD` env vars, if set, take precedence. `DATABASE_HOST` is never taken from the secret. Unset behaves exactly as before
 * `CHANGE_FEED_ALLOWED_CLIENT_IDS` - Comma-separated Cognito app client ids allowed to read the [change feed](#change-feed--what-changed-and-who-changed-it). Unset allows nobody
 * `CHANGE_FEED_SETTLE_SECONDS` - How many of the newest seconds the change feed holds back for transactions still committing (Default: 120)
 
@@ -80,6 +81,51 @@ For example, on Linux/Mac:
 
 ```
 DATABASE_HOST=localhost DATABASE_USER=myuser DATABASE_PASSWORD=mypassword npm run dev
+```
+
+## Publishing staging artifacts (publish only)
+
+The staging account (`804253134887`) receives Lambda packages through a **publish-only** workflow:
+`Publish staging artifact` ([.github/workflows/publish-staging-artifact.yml](.github/workflows/publish-staging-artifact.yml)),
+manually dispatched from `develop`.
+
+What it does:
+
+1. Verifies the dispatch is from the tip of `develop` (a stale commit is never published).
+2. Builds the package **before any AWS credentials exist** — babel `build`, a fresh `npm ci --omit=dev`
+   production tree, zipped with the handler at the root and the RDS trust bundle under `certs/`.
+3. Validates the zip layout (no `.env`, no credentials, under Lambda's 250 MB unzipped limit) and
+   records its SHA-256.
+4. Assumes the `streetlives-api-github-artifact-publisher` role (OIDC; protected by the
+   `STAGING_ARTIFACTS` GitHub environment) and **uploads the zip plus a JSON manifest** to
+   `s3://staging-streetlives-api-artifacts/streetlives-api/<sha>-<run>-<attempt>.zip`.
+5. Verifies the uploaded object's checksum.
+
+What it never does: deploy, invoke, update, migrate, or delete anything. The staging Lambda
+(`staging-streetlives-api`) currently runs a fail-closed 503 placeholder owned by CDK in
+[streetlives-infra](https://github.com/streetlives/streetlives-infra); until an infrastructure PR
+points that function at a published object version, publishing is just storage. **Do not update the
+staging function out-of-band** — a later infra deploy would restore the placeholder over it.
+
+Releasing a published artifact (separate, reviewed step in streetlives-infra): note the bucket,
+key, and object version from the workflow summary, then open an infra PR that sets the Lambda's
+code to that exact `s3://bucket/key` + `VersionId`. Rolling back is the same flow with an older
+object version — artifacts are never deleted, so any published version remains releaseable.
+
+Setup order (one-time): deploy the infra artifact stack + publisher role (streetlives-infra PR),
+then create the `STAGING_ARTIFACTS` GitHub environment restricted to `develop` with required
+reviewers, then dispatch the workflow.
+
+The publisher role trusts this repository's **immutable OIDC subject** —
+`repo:streetlives@16725430/streetlives-api@119272562:environment:STAGING_ARTIFACTS` (the numeric
+owner/repository ids make the subject unclaimable after a rename). That setting is per-repository
+and already active; verify or restore it with:
+
+```bash
+gh api repos/streetlives/streetlives-api/actions/oidc/customization/sub
+# use_default: true, use_immutable_subject: true
+gh api -X PUT repos/streetlives/streetlives-api/actions/oidc/customization/sub \
+  -F use_default=true -F use_immutable_subject=true
 ```
 
 ## API
