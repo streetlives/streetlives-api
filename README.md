@@ -116,6 +116,18 @@ Setup order (one-time): deploy the infra artifact stack + publisher role (street
 then create the `STAGING_ARTIFACTS` GitHub environment restricted to `develop` with required
 reviewers, then dispatch the workflow.
 
+The publisher role trusts this repository's **immutable OIDC subject** —
+`repo:streetlives@16725430/streetlives-api@119272562:environment:STAGING_ARTIFACTS` (the numeric
+owner/repository ids make the subject unclaimable after a rename). That setting is per-repository
+and already active; verify or restore it with:
+
+```bash
+gh api repos/streetlives/streetlives-api/actions/oidc/customization/sub
+# use_default: true, use_immutable_subject: true
+gh api -X PUT repos/streetlives/streetlives-api/actions/oidc/customization/sub \
+  -F use_default=true -F use_immutable_subject=true
+```
+
 ## API
 
 See [Postman documentation](https://documenter.getpostman.com/view/3922811/RVncdbse).

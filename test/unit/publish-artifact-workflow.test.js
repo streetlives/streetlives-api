@@ -94,9 +94,12 @@ describe('the staging artifact publish workflow', () => {
     expect(credentials.with['role-to-assume']).toBe(roleArn);
   });
 
-  it('serializes publishes and grants the token nothing but read', () => {
+  it('serializes publishes and grants the token nothing beyond read and OIDC', () => {
     expect(workflow.concurrency.group).toBe('publish-staging-artifact');
     expect(workflow.concurrency['cancel-in-progress']).toBe(false);
     expect(workflow.permissions.contents).toBe('read');
+    // OIDC role assumption fails without id-token: the runner cannot mint the
+    // web identity token that sts:AssumeRoleWithWebIdentity verifies.
+    expect(workflow.permissions['id-token']).toBe('write');
   });
 });

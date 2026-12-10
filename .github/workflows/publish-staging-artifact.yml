@@ -14,9 +14,11 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  # The AWS role is assumed via OIDC; the GitHub token needs nothing beyond
-  # reading the repository.
+  # Reading the repository is not enough: assuming the AWS role over OIDC
+  # requires the runner to mint a web identity token, which GitHub only
+  # issues when the job may request id-token.
   contents: read
+  id-token: write
 
 jobs:
   publish:
@@ -135,9 +137,9 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::804253134887:role/streetlives-api-github-artifact-publisher
           aws-region: us-east-1
-          # The role's trust also pins repository_id and the environment
-          # subject; the account check below fails the run if the ARN above
-          # ever resolves to some other account's role.
+          # The role's trust also pins the repo's immutable subject and the
+          # environment name; the account check below fails the run if the ARN
+          # above ever resolves to some other account's role.
           audience: sts.amazonaws.com
 
       - name: Guard the identity
