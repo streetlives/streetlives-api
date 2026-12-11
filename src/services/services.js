@@ -2,6 +2,7 @@ import { Op } from 'sequelize';
 
 import { getDayOfWeekInteger } from '../utils/times';
 import models from '../models';
+import reconcileRequiredDocuments from './required-documents';
 import {
   updateInstance,
   createInstance,
@@ -207,12 +208,22 @@ const updateDocuments = async (service, documents, { t, user, metadata }) => {
   } = documents;
 
   if (proofs != null) {
-    await destroyServiceRows(
-      models.RequiredDocument,
-      { service_id: service.id },
-      { t, user, metadata },
-    );
-    await Promise.all(proofs.map(proof =>
+    const existing = await models.RequiredDocument.findAll({
+      where: { service_id: service.id },
+      transaction: t,
+      order: [['created_at', 'ASC'], ['id', 'ASC']],
+    });
+    const { changed, added, removed } = reconcileRequiredDocuments(existing, proofs);
+    if (removed.length) {
+      await destroyServiceRows(
+        models.RequiredDocument,
+        { id: { [Op.in]: removed.map(({ id }) => id) } },
+        { t, user, metadata },
+      );
+    }
+    await Promise.all(changed.map(({ row, document }) =>
+      updateInstance(user, row, { document }, { transaction: t, metadata })));
+    await Promise.all(added.map(proof =>
       createInstance(user, models.RequiredDocument.create.bind(models.RequiredDocument), {
         service_id: service.id,
         document: proof,
@@ -226,12 +237,14 @@ const updateDocuments = async (service, documents, { t, user, metadata }) => {
   if (gracePeriod != null) { documentsInfoUpdates.grace_period = gracePeriod; }
   if (additionalInfo != null) { documentsInfoUpdates.additional_info = additionalInfo; }
 
-  await updateInstance(
-    user,
-    service.DocumentsInfo,
-    documentsInfoUpdates,
-    { transaction: t, metadata },
-  );
+  if (Object.keys(documentsInfoUpdates).length) {
+    await updateInstance(
+      user,
+      service.DocumentsInfo,
+      documentsInfoUpdates,
+      { transaction: t, metadata },
+    );
+  }
 };
 
 // What service.setTaxonomies([taxonomy]) did, but through the audited helpers.
@@ -317,15 +330,14 @@ export const updateService = (
   if (area) {
     updatePromises.push(updateServiceAreas(service, area, { t, user, metadata }));
   }
- 
-  if(whoDoesItServe) {
 
+  if (whoDoesItServe) {
     updatePromises.push(updateEligibilityParam(
       service,
       'age',
       {
         eligible_values: whoDoesItServe,
-        description: ''
+        description: '',
       },
       { t, user, metadata },
     ));

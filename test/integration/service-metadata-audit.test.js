@@ -135,6 +135,52 @@ describe('service metadata audit', () => {
     expect(await deletesFor('required_documents', removedIds)).toHaveLength(removedIds.length);
   });
 
+  it('preserves required document rows for unchanged and edited text', async () => {
+    await patchService({ documents: { proofs: ['photo ID', 'Proof of address'] } });
+    const before = await models.RequiredDocument.findAll({ where: { service_id: service.id } });
+    const idsByDocument = Object.fromEntries(before.map(row => [row.document, row.id]));
+    await patchService({ documents: { proofs: ['Proof of address', 'photo ID'] } });
+    const reaffirmed = await models.RequiredDocument.findAll({ where: { service_id: service.id } });
+    expect(Object.fromEntries(reaffirmed.map(row => [row.document, row.id])))
+      .toEqual(idsByDocument);
+    expect(await deletesFor('required_documents', Object.values(idsByDocument))).toHaveLength(0);
+    const unchangedUpdates = await models.Metadata.findAll({
+      where: {
+        resource_table: 'required_documents',
+        resource_id: Object.values(idsByDocument),
+        last_action_type: models.Metadata.actionTypes.update,
+      },
+    });
+    expect(unchangedUpdates).toHaveLength(0);
+
+    const editedAt = '2030-01-04T01:00:00.000Z';
+    await patchService({
+      documents: { proofs: ['photo ID', 'Proof of address.'] },
+      metadata: { lastUpdated: editedAt },
+    });
+    const after = await models.RequiredDocument.findAll({ where: { service_id: service.id } });
+    expect(after).toHaveLength(2);
+    expect(after.find(row => row.document === 'photo ID').id).toBe(idsByDocument['photo ID']);
+    expect(after.find(row => row.document === 'Proof of address.').id)
+      .toBe(idsByDocument['Proof of address']);
+    expect(await deletesFor('required_documents', Object.values(idsByDocument))).toHaveLength(0);
+    const edit = await models.Metadata.findOne({
+      where: {
+        resource_table: 'required_documents',
+        resource_id: idsByDocument['Proof of address'],
+        field_name: 'document',
+        last_action_type: models.Metadata.actionTypes.update,
+      },
+    });
+    expect(edit.previous_value).toBe('Proof of address');
+    expect(edit.replacement_value).toBe('Proof of address.');
+    expect(new Date(edit.last_action_date).toISOString()).toBe(editedAt);
+
+    await patchService({ documents: { proofs: ['photo ID'] } });
+    expect(await deletesFor('required_documents', [idsByDocument['Proof of address']]))
+      .toHaveLength(1);
+  });
+
   it('records cleared event information', async () => {
     const removedIds = await seedThenClear(
       models.EventRelatedInfo,
