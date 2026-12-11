@@ -241,6 +241,17 @@ an entry without a token is never served. If Valkey can't be reached when a writ
 response stays cached and a `cache: invalidation` error is logged. The one time-based expiry is a
 holiday schedule, which the response drops the day after its `valid_to`.
 
+**Map pins** (`GET /locations?locationFieldsOnly=true`, what yourpeer's map requests) are cached in the
+same Valkey, under different rules. Only requests without a search, `naturalLanguageQuery`, `openAt`, a
+position, a page or a sort order qualify; the rest of the query string is the key, so an unexpected
+parameter costs a miss rather than the wrong pins. One token, `pins:{pins}:token`, stands for every
+cached search: each stored response begins with the token it was stored under and is served only while
+that token is current, and **every write that `location-cache-invalidation.js` tracks deletes it**,
+because one edit can change many searches. Stored pins are Brotli-compressed (an unfiltered response is
+about 1.2 MB of JSON, and ElastiCache Serverless bills 1 ECPU per KB read or written) and expire after
+`CACHE_PINS_TTL_SECONDS`, which also bounds what an unseen write (direct SQL, a migration) can leave
+stale.
+
 The cache fills on demand: the first request for a slug after it was dropped is a miss, and stores
 the response. **After a deploy that changes the response shape, or a migration that edits reference
 data** (taxonomies, languages, eligibility parameters, neighborhoods), start with an empty cache by
@@ -282,5 +293,6 @@ invalidation since. They have no expiry, so they also keep using storage until t
 | `CACHE_ENABLED` | `false` | Turns on the Valkey response cache; needs `CACHE_URL` too |
 | `CACHE_URL` | — | `rediss://<endpoint>:6379` for ElastiCache (TLS); from `infra/response-cache.yaml`'s output |
 | `CACHE_TTL_SECONDS` | 0 | 0 keeps entries until a write invalidates them; a positive value caps their lifetime as a safety net |
+| `CACHE_PINS_TTL_SECONDS` | 600 | Lifetime of cached map pins; `CACHE_TTL_SECONDS` wins if shorter. 0 stops caching pins |
 | `CACHE_KEY_PREFIX` | — | Namespaces keys; a never-used value starts with an empty cache (see "Response cache") |
 | `CACHE_CONNECT_TIMEOUT_MS` / `CACHE_COMMAND_TIMEOUT_MS` | 1000 / 250 | Bounds on what a slow cache can add to a request |

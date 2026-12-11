@@ -17,7 +17,12 @@ import { NotFoundError, ValidationError, ServiceUnavailableError } from '../util
 import { detectImage } from '../utils/image';
 import { isBase64 } from '../utils/base64';
 import * as photoStorage from '../services/photo-storage';
-import { getCachedLocationResponse, setCachedLocationResponse } from '../services/cache';
+import {
+  getCachedLocationResponse,
+  setCachedLocationResponse,
+  getCachedMapPins,
+  setCachedMapPins,
+} from '../services/cache';
 import { redactPii } from '../utils/redact-pii';
 import { getClientIp } from '../utils/request';
 import { parseNaturalLanguageQuery } from './openai';
@@ -293,6 +298,36 @@ const buildLocationResponseBySlug = async (slug) => {
   return { body: JSON.stringify(response), expiresAt: responseExpiry(response) };
 };
 
+// Parameters that make a /locations response unfit to cache: a search's results are personal and
+// unbounded, openAt depends on the time, a position on where the user is, and pages and sort
+// orders belong to the list rather than the map.
+const UNCACHEABLE_PINS_PARAMS = [
+  'searchString',
+  'naturalLanguageQuery',
+  'openAt',
+  'latitude',
+  'longitude',
+  'radius',
+  'minResults',
+  'pageNumber',
+  'pageSize',
+  'sortBy',
+];
+
+// The cache key for the map pins a /locations request asks for, or null if it shouldn't be cached.
+// yourpeer's map sends locationFieldsOnly=true with a category's taxonomies and filters. Every
+// other parameter is part of the key, so an unexpected one costs a miss, never the wrong pins.
+const mapPinsSearch = (query) => {
+  if (!parseBoolean(query.locationFieldsOnly)) {
+    return null;
+  }
+  const isSet = value => value !== undefined && value !== '';
+  if (UNCACHEABLE_PINS_PARAMS.some(param => isSet(query[param]))) {
+    return null;
+  }
+  return JSON.stringify(Object.keys(query).sort().map(key => [key, query[key]]));
+};
+
 export default {
   find: async (req, res, next) => {
     try {
@@ -335,6 +370,14 @@ export default {
 
       if (ageMin != null && ageMax != null && ageMin > ageMax) {
         throw new ValidationError('ageMin cannot be greater than ageMax');
+      }
+
+      // Cache-aside for map pins, as in getInfoBySlug: look up before Postgres is queried.
+      const pinsSearch = mapPinsSearch(req.query);
+      const pins = pinsSearch ? await getCachedMapPins(pinsSearch) : null;
+      if (pins && pins.value) {
+        res.set('X-Api-Cache', 'HIT').type('json').send(pins.value);
+        return;
       }
 
       let nlParams = null;
@@ -543,6 +586,12 @@ export default {
       if (pageNumber !== undefined && pageSize !== undefined) {
         res.setHeader('Pagination-Count', paginationCount);
         res.setHeader('Total-Count', totalNumLocations);
+      }
+      if (pins && config.cache.enabled && config.cache.pinsTtlSeconds > 0) {
+        const body = JSON.stringify(formattedLocations);
+        await setCachedMapPins(pins.token, body);
+        res.set('X-Api-Cache', pins.token ? 'MISS' : 'BYPASS').type('json').send(body);
+        return;
       }
       res.send(formattedLocations);
     } catch (err) {

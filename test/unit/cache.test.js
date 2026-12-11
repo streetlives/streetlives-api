@@ -49,6 +49,39 @@ jest.mock('ioredis', () => {
       return [null, newToken];
     }
 
+    // What the two pins scripts do (TTLs aside). Like the Buffer variants ioredis generates, these
+    // take and return Buffers.
+    async readPinsBuffer(token, key, newToken) {
+      this.check();
+      if (!this.store.has(token)) {
+        this.store.set(token, newToken);
+        return [null, Buffer.from(newToken)];
+      }
+      const current = this.store.get(token);
+      const stored = this.store.get(key);
+      const prefix = Buffer.from(current);
+      const value = stored && stored.subarray(0, prefix.length).equals(prefix)
+        ? stored.subarray(prefix.length)
+        : null;
+      return [value, Buffer.from(current)];
+    }
+
+    async storePinsIfCurrent(token, key, callerToken, value, ttlMs) {
+      this.check();
+      if (this.store.get(token) !== callerToken) {
+        return 0;
+      }
+      this.store.set(key, Buffer.concat([Buffer.from(callerToken), value]));
+      this.expiries.set(key, ttlMs);
+      return 1;
+    }
+
+    async del(...keys) {
+      this.check();
+      this.deletes.push(keys);
+      return keys.filter(key => this.store.delete(key)).length;
+    }
+
     async storeLocationIfCurrent(body, token, callerToken, value, expiry) {
       this.check();
       if (this.store.get(token) !== callerToken) {
@@ -165,7 +198,8 @@ describe('location response cache', () => {
     process.env.CACHE_KEY_PREFIX = 'stage:';
     await cache.getCachedLocationResponse('x');
     expect(latestClient().url).toBe('rediss://cache.test.invalid:6379');
-    expect(latestClient().definedCommands).toEqual(['readLocation', 'storeLocationIfCurrent']);
+    expect(latestClient().definedCommands)
+      .toEqual(['readLocation', 'storeLocationIfCurrent', 'readPins', 'storePinsIfCurrent']);
     expect(latestClient().options).toEqual(expect.objectContaining({
       keyPrefix: 'stage:',
       connectTimeout: 1000,
@@ -276,6 +310,92 @@ describe('location response cache', () => {
     const read = jest.spyOn(latestClient(), 'readLocation');
     expect(await cache.getCachedLocationResponse('a'.repeat(257))).toEqual(BYPASS);
     expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('map pins cache', () => {
+  const originalEnv = { ...process.env };
+  const PINS = JSON.stringify([{ id: 'a', name: 'Somewhere', position: { coordinates: [1, 2] } }]);
+  const pinsKeys = () => [...latestClient().store.keys()].filter(key => key.startsWith('pins:'));
+
+  beforeEach(async () => {
+    await cache.resetForTesting();
+    process.env.CACHE_ENABLED = 'true';
+    process.env.CACHE_URL = 'rediss://cache.test.invalid:6379';
+    delete process.env.CACHE_TTL_SECONDS;
+    delete process.env.CACHE_PINS_TTL_SECONDS;
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    jest.restoreAllMocks();
+  });
+
+  it('misses, stores compressed for 10 minutes by default, then hits', async () => {
+    const miss = await cache.getCachedMapPins('search-a');
+    expect(miss).toEqual({ token: { search: 'search-a', id: expect.any(String) }, value: null });
+
+    expect(await cache.setCachedMapPins(miss.token, PINS)).toBe(true);
+    const [key] = pinsKeys().filter(k => !k.endsWith(':token'));
+    expect(latestClient().expiries.get(key)).toBe('600000');
+    // Stored as the token followed by Brotli, not as the JSON itself.
+    expect(latestClient().store.get(key).includes(Buffer.from('Somewhere'))).toBe(false);
+
+    expect((await cache.getCachedMapPins('search-a')).value).toBe(PINS);
+    expect((await cache.getCachedMapPins('search-b')).value).toBeNull();
+  });
+
+  it('uses CACHE_TTL_SECONDS when it is shorter', async () => {
+    process.env.CACHE_TTL_SECONDS = '120';
+    const { token } = await cache.getCachedMapPins('search-a');
+    await cache.setCachedMapPins(token, PINS);
+    const [key] = pinsKeys().filter(k => !k.endsWith(':token'));
+    expect(latestClient().expiries.get(key)).toBe('120000');
+  });
+
+  it('drops every search with one delete of the token', async () => {
+    const a = await cache.getCachedMapPins('search-a');
+    await cache.setCachedMapPins(a.token, PINS);
+    const b = await cache.getCachedMapPins('search-b');
+    await cache.setCachedMapPins(b.token, PINS);
+
+    await cache.invalidateMapPins();
+
+    expect(latestClient().deletes).toEqual([['pins:{pins}:token']]);
+    expect((await cache.getCachedMapPins('search-a')).value).toBeNull();
+    expect((await cache.getCachedMapPins('search-b')).value).toBeNull();
+  });
+
+  // Postgres was read, then a write committed and invalidated, and only then does the reader try
+  // to store what it read.
+  it('refuses to store pins read before an invalidation', async () => {
+    const { token } = await cache.getCachedMapPins('search-a');
+    await cache.invalidateMapPins();
+    expect(await cache.setCachedMapPins(token, PINS)).toBe(false);
+    expect((await cache.getCachedMapPins('search-a')).value).toBeNull();
+  });
+
+  it('caches no pins when CACHE_PINS_TTL_SECONDS is 0', async () => {
+    process.env.CACHE_PINS_TTL_SECONDS = '0';
+    expect(await cache.getCachedMapPins('search-a')).toEqual({ token: null, value: null });
+    expect(await cache.setCachedMapPins({ search: 'search-a', id: 'x' }, PINS)).toBe(false);
+  });
+
+  it('bypasses searches too long to be real', async () => {
+    expect(await cache.getCachedMapPins('x'.repeat(4097)))
+      .toEqual({ token: null, value: null });
+  });
+
+  it('fails open on command errors and never throws', async () => {
+    const { token } = await cache.getCachedMapPins('search-a');
+    latestClient().failWith = new Error('Command timed out');
+
+    expect(await cache.getCachedMapPins('search-a')).toEqual({ token: null, value: null });
+    expect(await cache.setCachedMapPins(token, PINS)).toBe(false);
+    await expect(cache.invalidateMapPins()).resolves.toBeUndefined();
+    expect(console.error)
+      .toHaveBeenCalledWith(expect.stringContaining('invalidation of the map pins failed'));
   });
 });
 
