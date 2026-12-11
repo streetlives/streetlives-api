@@ -7,6 +7,12 @@ export default {
     }).required(),
   },
 
+  getContacts: {
+    query: Joi.object().keys({
+      locationId: Joi.string().guid().required(),
+    }).required(),
+  },
+
   getHighlights: {
     query: Joi.object().keys({
       locationId: Joi.string().guid().required(),
