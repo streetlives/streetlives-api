@@ -10,6 +10,7 @@ npm run build        # Transpile src/ → dist/ via Babel
 npm start            # Build + run production server
 
 npm run lint         # ESLint (airbnb-base, max-len 100)
+npm run check-types  # TypeScript (tsc --noEmit); Babel still does the compiling
 npm test             # Integration tests (Jest, --runInBand, requires a running Postgres DB)
 npm run test:watch   # Tests in watch mode
 
