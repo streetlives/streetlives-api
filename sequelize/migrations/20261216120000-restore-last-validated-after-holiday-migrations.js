@@ -39,7 +39,17 @@
 // Updating last_validated_at fires no trigger (locations_update_trigger watches name,
 // organization and additional_info only) and writes no metadata, so it does not repeat the
 // problem it fixes.
-const RESTORE = `
+//
+// Finding the locations takes about a minute on production, whose streetlives role has
+// statement_timeout = 30s; the first production run was cancelled by it. So the migration raises
+// the timeout for its own transaction only (SET LOCAL), and works out the new values with a read
+// before it writes. The UPDATE then takes milliseconds, so location rows are locked only that
+// long, and it skips any location whose last_validated_at changed while the read ran: that is a
+// real edit, which must not be overwritten.
+const SET_TIMEOUT = "SET LOCAL statement_timeout = '15min'";
+
+const SELECT_RESTORES = `
+  CREATE TEMPORARY TABLE restore_last_validated ON COMMIT DROP AS
   WITH candidates AS (
     SELECT locations.id, locations.last_validated_at
     FROM locations
@@ -78,20 +88,31 @@ const RESTORE = `
     FROM bulk_stamped
     LEFT JOIN linked_audit ON linked_audit.id = bulk_stamped.id
   )
-  UPDATE locations
-  SET last_validated_at = restored.audited
+  SELECT id, last_validated_at AS stamp, audited
   FROM restored
-  WHERE locations.id = restored.id
-    AND restored.audited IS NOT NULL
-    AND restored.last_validated_at > restored.audited + interval '1 minute'
-    AND (restored.linked IS NULL
-      OR restored.linked < restored.last_validated_at - interval '1 minute')
+  WHERE audited IS NOT NULL
+    AND last_validated_at > audited + interval '1 minute'
+    AND (linked IS NULL OR linked < last_validated_at - interval '1 minute')
+`;
+
+const RESTORE = `
+  UPDATE locations
+  SET last_validated_at = restore_last_validated.audited
+  FROM restore_last_validated
+  WHERE locations.id = restore_last_validated.id
+    AND locations.last_validated_at = restore_last_validated.stamp
   RETURNING locations.id
 `;
 
 export default {
   up: async (queryInterface) => {
-    const [restored] = await queryInterface.sequelize.query(RESTORE);
+    const { sequelize } = queryInterface;
+    const restored = await sequelize.transaction(async (transaction) => {
+      await sequelize.query(SET_TIMEOUT, { transaction });
+      await sequelize.query(SELECT_RESTORES, { transaction });
+      const [rows] = await sequelize.query(RESTORE, { transaction });
+      return rows;
+    });
     // eslint-disable-next-line no-console
     console.log(`Restored last_validated_at on ${restored.length} locations`);
   },
