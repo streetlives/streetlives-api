@@ -120,4 +120,51 @@ describe('restore-last-validated-after-holiday-migrations migration on Postgres'
     await migration.default.up(queryInterface, Sequelize);
     expect(await stampedAt(stamped, AUDITED)).toBe(true);
   }, 30000);
+
+  // A person adding a holiday schedule to a service shared by five locations stamps all five with
+  // one NOW(), just as a bulk migration does. Once that schedule is deleted again,
+  // get_last_validated_date_for_location() can no longer reach its audit rows, but they still
+  // name the service, so the edit must count as audited.
+  it('keeps a real edit to a since-deleted schedule of a shared service', async () => {
+    const sharedService = await models.Service.create({
+      name: 'Service shared by five locations',
+      organization_id: organization.id,
+    });
+    // Another schedule stays, so the locations still have holiday rows afterwards.
+    await models.HolidaySchedule.create({ service_id: sharedService.id, closed: true });
+    const locations = await createLocations(5, {
+      service: sharedService, stamp: AUDITED, auditedAt: AUDITED,
+    });
+
+    // As data-changes.js audits a create and a delete: the service id is the replacement_value
+    // of the create and the previous_value of the delete.
+    const [[{ id: scheduleId }]] = await sequelize.query(`INSERT INTO holiday_schedules
+        (id, service_id, closed, created_at, updated_at)
+      VALUES (gen_random_uuid(), :serviceId, true, now(), now()) RETURNING id`, {
+      replacements: { serviceId: sharedService.id },
+    });
+    await sequelize.query(`INSERT INTO metadata
+        (id, resource_id, resource_table, last_action_date, last_action_type, field_name,
+          previous_value, replacement_value, created_at, updated_at)
+      VALUES
+        (gen_random_uuid(), :scheduleId, 'holiday_schedules', now(), 'create', 'service_id',
+          NULL, :serviceId, now(), now()),
+        (gen_random_uuid(), :scheduleId, 'holiday_schedules', now(), 'delete', 'service_id',
+          :serviceId, NULL, now(), now())`, {
+      replacements: { scheduleId, serviceId: sharedService.id },
+    });
+    await sequelize.query('DELETE FROM holiday_schedules WHERE id = :scheduleId', {
+      replacements: { scheduleId },
+    });
+
+    const [{ stamp }] = await select(
+      'SELECT DISTINCT last_validated_at::text AS stamp FROM locations WHERE id IN (:ids)',
+      { ids: locations.map(location => location.id) },
+    );
+    expect(await stampedAt(locations, stamp)).toBe(true);
+
+    await migration.default.up(queryInterface, Sequelize);
+
+    expect(await stampedAt(locations, stamp)).toBe(true);
+  }, 30000);
 });

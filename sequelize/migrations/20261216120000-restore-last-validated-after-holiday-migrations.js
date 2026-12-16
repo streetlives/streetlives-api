@@ -15,17 +15,26 @@
 // - the location has holiday_schedules rows: nothing else fired the trigger;
 // - the stamp is no older than 2026-10-19, before which neither migration existed;
 // - five or more such locations share the exact same last_validated_at. NOW() is the start of
-//   the transaction, so a bulk UPDATE gives every location it touches one identical value, which
-//   a person's edits do not;
+//   the transaction, so a bulk UPDATE gives every location it touches one identical value;
 // - the stamp is over a minute newer than the location's latest audited change, so a location
-//   edited since then (and audited) is left as it is.
+//   edited since then (and audited) is left as it is;
+// - no audit row that links to the location or one of its services (field_name service_id or
+//   location_id, the id in replacement_value for a create or update and previous_value for a
+//   delete) is from within a minute before the stamp or later.
+//
+// The last check is what tells a person's edit from a migration once the edited row is gone. A
+// person adding a holiday schedule to a service of five locations also stamps all five with one
+// NOW(); if that schedule is deleted afterwards, get_last_validated_date_for_location() can no
+// longer reach its audit rows, since it joins them through rows that still exist. They still
+// name the service, though, and the migrations wrote no audit rows at all.
 //
 // A location with no audited change at all is left alone, since there is no value to restore.
-// So is a location whose newest change was to a holiday schedule deleted since: its audit rows
-// can no longer be joined to the location, but it does not share a stamp with four others.
 //
-// Against production on 2026-12-16 this selects exactly the 1,500 locations stamped at
-// 2026-12-05 12:18:17.525435 and 12:18:24.397986 UTC.
+// Against production on 2026-12-16 this selects 1,492 of the 1,501 locations stamped at
+// 2026-12-05 12:18:17.525435 and 12:18:24.397986 UTC. Of the other nine, one was edited and
+// audited on 2026-12-13, and eight had audited changes after the stamp to rows that fire no
+// validation trigger (service categories, Street View, a removed service): rolling those back to
+// October or November would hide a December edit, so they keep the stamp.
 //
 // Updating last_validated_at fires no trigger (locations_update_trigger watches name,
 // organization and additional_info only) and writes no metadata, so it does not repeat the
@@ -49,9 +58,25 @@ const RESTORE = `
       SELECT last_validated_at FROM candidates GROUP BY last_validated_at HAVING count(*) >= 5
     )
   ),
-  restored AS (
-    SELECT id, last_validated_at, get_last_validated_date_for_location(id) AS audited
+  links AS (
+    SELECT bulk_stamped.id, sal.service_id::text AS link
     FROM bulk_stamped
+    JOIN service_at_locations sal ON sal.location_id = bulk_stamped.id
+    UNION
+    SELECT id, id::text FROM bulk_stamped
+  ),
+  linked_audit AS (
+    SELECT links.id, max(metadata.created_at) AS latest
+    FROM links
+    JOIN metadata ON COALESCE(metadata.replacement_value, metadata.previous_value) = links.link
+    WHERE metadata.field_name IN ('service_id', 'location_id')
+    GROUP BY links.id
+  ),
+  restored AS (
+    SELECT bulk_stamped.id, bulk_stamped.last_validated_at, linked_audit.latest AS linked,
+      get_last_validated_date_for_location(bulk_stamped.id) AS audited
+    FROM bulk_stamped
+    LEFT JOIN linked_audit ON linked_audit.id = bulk_stamped.id
   )
   UPDATE locations
   SET last_validated_at = restored.audited
@@ -59,6 +84,8 @@ const RESTORE = `
   WHERE locations.id = restored.id
     AND restored.audited IS NOT NULL
     AND restored.last_validated_at > restored.audited + interval '1 minute'
+    AND (restored.linked IS NULL
+      OR restored.linked < restored.last_validated_at - interval '1 minute')
   RETURNING locations.id
 `;
 
