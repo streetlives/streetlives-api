@@ -167,4 +167,48 @@ describe('restore-last-validated-after-holiday-migrations migration on Postgres'
 
     expect(await stampedAt(locations, stamp)).toBe(true);
   }, 30000);
+
+  // Production's streetlives role has statement_timeout = 30s, and finding the locations takes
+  // about a minute there: the first production run was cancelled. Reproduce that at small scale
+  // with a connection whose timeout is shorter than a deliberately slowed lookup.
+  it('finishes under a role statement_timeout shorter than the lookup', async () => {
+    const service = await models.Service.create({
+      name: 'Service for the timeout test',
+      organization_id: organization.id,
+    });
+    await models.HolidaySchedule.create({ service_id: service.id, closed: true });
+    const stamp = '2026-12-05 13:00:00.123456+00';
+    const locations = await createLocations(5, { service, stamp, auditedAt: AUDITED });
+
+    const limited = new Sequelize(
+      sequelize.config.database,
+      sequelize.config.username,
+      sequelize.config.password,
+      {
+        ...sequelize.options,
+        dialectOptions: { ...sequelize.options.dialectOptions, statement_timeout: 200 },
+      },
+    );
+    await sequelize.query(`ALTER FUNCTION get_last_validated_date_for_location(uuid)
+      RENAME TO real_get_last_validated_date_for_location`);
+    try {
+      await sequelize.query(`CREATE FUNCTION get_last_validated_date_for_location(id uuid)
+        RETURNS timestamp with time zone LANGUAGE sql AS $$
+          SELECT real_get_last_validated_date_for_location(id) FROM pg_sleep(0.1)
+        $$`);
+      // Five slowed lookups take 0.5 s, over the connection's 0.2 s.
+      await expect(limited.query('SELECT get_last_validated_date_for_location(id) FROM locations'
+        + ' WHERE id IN (:ids)', { replacements: { ids: locations.map(l => l.id) } }))
+        .rejects.toThrow(/statement timeout/);
+
+      await migration.default.up(limited.getQueryInterface(), Sequelize);
+    } finally {
+      await limited.close();
+      await sequelize.query('DROP FUNCTION get_last_validated_date_for_location(uuid)');
+      await sequelize.query(`ALTER FUNCTION real_get_last_validated_date_for_location(uuid)
+        RENAME TO get_last_validated_date_for_location`);
+    }
+
+    expect(await stampedAt(locations, AUDITED)).toBe(true);
+  }, 30000);
 });
