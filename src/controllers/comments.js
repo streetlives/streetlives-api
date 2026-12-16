@@ -1,12 +1,12 @@
 import Joi from 'joi';
-import { col, fn, cast, literal } from 'sequelize';
+import { col, fn, cast, literal, Op } from 'sequelize';
 import commentSchemas from './validation/comments';
 import models from '../models';
 import { createInstance, destroyInstance, updateInstance } from '../services/data-changes';
 import { ForbiddenError, NotFoundError } from '../utils/errors';
 import { regenerateHighlightsForLocation } from './comment-highlights';
 import commentEmail, { replyEmail } from '../services/comment-email';
-import { requireOrganizationScope } from '../services/organization-scope';
+import { hasOrganizationScope, requireOrganizationScope } from '../services/organization-scope';
 import { extractCommentContent } from '../utils/helpers';
 import { getClientIp } from '../utils/request';
 
@@ -70,6 +70,50 @@ export default {
         order: [['created_at', 'DESC']],
       });
       res.send(comments);
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  // The commenter's email, which GET /comments leaves out, for the people the commenter left
+  // it for: admins, and whoever represents the location's organization. Street-team accounts
+  // without that organization in their claim get nothing, since they don't answer feedback.
+  getContacts: async (req, res, next) => {
+    try {
+      await Joi.validate(req, commentSchemas.getContacts, { allowUnknown: true });
+
+      const { locationId } = req.query;
+
+      const location = await models.Location.findByPk(locationId, {
+        attributes: ['id', 'organization_id'],
+      });
+      if (!location) {
+        throw new NotFoundError('Location not found');
+      }
+
+      const isAdmin = !!req.userIsAdmin;
+      if (!isAdmin && !hasOrganizationScope(req, location.organization_id)) {
+        throw new ForbiddenError('Not authorized to see contact info for this organization');
+      }
+
+      const where = {
+        location_id: locationId,
+        reply_to_id: null,
+        contact_info: { [Op.ne]: null },
+      };
+      // Only admins are shown hidden comments, so nobody else needs their contact info.
+      if (!isAdmin) {
+        where.hidden = { [Op.not]: true };
+      }
+
+      const contacts = await models.Comment.findAll({
+        where,
+        attributes: ['id', 'contact_info'],
+        order: [['created_at', 'DESC']],
+      });
+
+      res.set('Cache-Control', 'private, no-store');
+      res.send(contacts);
     } catch (err) {
       next(err);
     }

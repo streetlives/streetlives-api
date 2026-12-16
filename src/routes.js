@@ -72,6 +72,10 @@ export default (app) => {
   app.get('/languages', languages.getAll);
 
   app.get('/comments', comments.get);
+  // The commenters' emails that GET /comments leaves out. Not under /comments or
+  // /locations/{id}: API Gateway serves both without an authorizer, so getUser would never
+  // see verified claims there. This top-level path falls through to /{proxy+}.
+  app.get('/comment-contacts', getUser, comments.getContacts);
   app.post('/comments', comments.create);
   app.put('/comments/email/:commentId', comments.setEmail);
   app.put('/comments/report/:commentId', comments.report);
