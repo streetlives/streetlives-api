@@ -47,6 +47,30 @@ const AWS_STUB = [
   '      for arg in "$@"; do case "$arg" in sgr-*) echo "$arg" >> "$revoked" ;; esac; done',
   '    fi',
   '    printf \'True\\n\' ;;',
+  // STREET-39 migrator publisher: identity, ECR digest and S3 provenance.
+  // STS_ACCOUNT / STS_ARN let a test refuse the right role in the wrong
+  // account or the wrong role in the right one; ECR_DIGEST is what
+  // describe-images reports ('None' simulates no image for the tag);
+  // S3_READBACK_DIGEST is what get-object returns for the record put-object
+  // just wrote (defaulting to the digest this run pushed).
+  '  "sts get-caller-identity")',
+  '    case "$*" in',
+  '      *"--query Account"*) printf \'%s\\n\' "${STS_ACCOUNT-804253134887}" ;;',
+  '      *"--query Arn"*) printf \'%s\\n\' '
+  + '"${STS_ARN-arn:aws:sts::804253134887:assumed-role/'
+  + 'streetlives-api-github-migrator-publisher/GitHubActions}" ;;',
+  '      *) printf \'%s\\n\' "${STS_ACCOUNT-804253134887}" ;;',
+  '    esac ;;',
+  '  "ecr describe-images")',
+  '    printf \'%s\\n\' '
+  + '"${ECR_DIGEST-sha256:0123456789abcdef0123456789abcdef0123456789abcdef'
+  + '0123456789abcdef}" ;;',
+  '  "s3api put-object")',
+  '    printf \'%s\\n\' "${S3_VERSION_ID-version-1234}" ;;',
+  '  "s3api get-object")',
+  '    out_file=""; for arg in "$@"; do case "$arg" in *.json) out_file="$arg" ;; esac; done',
+  '    printf \'{"image_digest":"%s"}\\n\' "${S3_READBACK_DIGEST-${IMAGE_DIGEST}}" \\',
+  '  > "$out_file" ;;',
   '  *) echo "unexpected aws call: $*" >&2; exit 9 ;;',
   'esac',
   '',
@@ -117,7 +141,10 @@ const runnerFor = (step) => {
       cwd: dir,
       encoding: 'utf8',
       env: Object.assign({}, process.env, {
-        PATH: `${bin}:${process.env.PATH}`,
+        // path.delimiter is ':' on the POSIX hosts the shell-step scripts
+        // assume (Linux runners, macOS dev) and ';' on Windows, where a
+        // Git-for-Windows bash resolves the stub bin dir correctly with it.
+        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
         CALLS_LOG: callsLog,
         GITHUB_OUTPUT: outputs,
       }, env),

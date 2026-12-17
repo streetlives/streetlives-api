@@ -1,0 +1,320 @@
+# STREET-39: publish the staging migrator image to ECR (publish only).
+#
+# What this workflow is, and deliberately is not:
+#   - It builds docker/migrator and pushes it to the private staging ECR repo
+#     (staging-streetlives-migrator, account 804253134887, us-east-1), tagged
+#     with the git SHA and latest.
+#   - It writes a provenance JSON record to S3 (bucket staging-streetlives-api-artifacts,
+#     key streetlives-api/migrator/provenance/<sha>.json) so an operator can
+#     trace exactly which commit produced the digest a Fargate task pinned.
+#   - It NEVER deploys anything, never runs any migration, and holds no ECS
+#     permissions and no database secret access. The task that runs migrations
+#     is created out-of-band (streetlives-infra's staging-streetlives-migration
+#     stack, digest-pinned via its ImageTagParam parameter). The publisher
+#     role's policy is the real boundary: ECR push to one repo + S3 put under
+#     one prefix, nothing else.
+#
+# Trigger design: dispatch-only for publishing, plus a PR-path dry-run build
+# (build the image, push nothing). An image that can migrate a database schema
+# is published only deliberately:
+#   - `workflow_dispatch` from develop, gated by the protected
+#     STAGING_MIGRATOR GitHub environment, whose required reviewers approve
+#     each publish.
+#   - On pull_request, the workflow builds the image and stops before any AWS
+#     credentials exist. Two things make that safe by construction rather than
+#     by convention:
+#       * the `environment:` key is an expression that evaluates to
+#         STAGING_MIGRATOR on dispatch and to nothing on pull_request, so a
+#         PR run never queues for an environment approval;
+#       * every credential-bearing step is additionally gated on the dispatch
+#         event, and the role's OIDC trust only accepts the subject a
+#         STAGING_MIGRATOR environment run mints - a PR run cannot assume the
+#         role even if a step gate were ever removed.
+#     The build alone still proves the Dockerfile builds against the PR's
+#     tree, which is what the dry-run exists for.
+#
+# The infra side (streetlives-infra, separate PR) owns:
+#   - the ECR repository `staging-streetlives-migrator` in 804253134887/us-east-1;
+#   - the OIDC publisher role `streetlives-api-github-migrator-publisher`, whose
+#     trust pins sub prefix
+#     'repo:streetlives@16725430/streetlives-api@119272562:environment:STAGING_MIGRATOR'
+#     (the repo's immutable-ID subject template; the environment's reviewers
+#     are who can obtain the credentials at all);
+#   - the S3 grant this workflow needs on that role:
+#       s3:PutObject / s3:GetObject / s3:GetObjectVersion on
+#       arn:aws:s3:::staging-streetlives-api-artifacts/streetlives-api/migrator/provenance/*
+#     alongside its ECR grant (see docker/migrator/README.md for the exact
+#     statements). Until that merges and the STAGING_MIGRATOR environment
+#     exists, this workflow fails at credential time - fail closed.
+
+name: Publish staging migrator image
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm-account:
+        description: Type the AWS account id the image will be published to. Required as a guard against a misconfigured role.
+        required: true
+  pull_request:
+    paths:
+      - 'docker/migrator/**'
+      - 'sequelize/migrations/**'
+      - 'src/utils/ssl.js'
+      - 'src/certs/**'
+      - '.github/workflows/publish-staging-migrator.yml'
+      - 'package.json'
+      - 'package-lock.json'
+
+concurrency:
+  # One publish at a time per ref: concurrent pushes could interleave digest
+  # and provenance records for the same commit.
+  group: publish-staging-migrator-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  # Reading the repository is not enough: assuming the AWS role over OIDC
+  # requires the runner to mint a web identity token, which GitHub only
+  # issues when the job may request id-token.
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # STAGING_MIGRATOR on a deliberate dispatch (whose reviewers approve the
+    # publish); no environment at all on the pull_request dry-run, so PR
+    # builds never queue behind an environment approval. The mapping form is
+    # required: GitHub only evaluates expressions in environment.name, and an
+    # empty name is a true no-op (no gate, no deployment record, no phantom
+    # environment). The publisher role's OIDC trust only matches the subject a
+    # STAGING_MIGRATOR run mints, so a PR run cannot assume it even if a step
+    # gate were removed.
+    environment:
+      name: ${{ github.event_name == 'workflow_dispatch' && 'STAGING_MIGRATOR' || '' }}
+    env:
+      # Everything below is non-secret configuration; the role's own policy
+      # (streetlives-infra) is the real boundary.
+      AWS_REGION: us-east-1
+      AWS_ACCOUNT_ID: '804253134887'
+      ECR_REPOSITORY: staging-streetlives-migrator
+      # streetlives-infra's artifactBucketName() helper produces
+      # '<env>-streetlives-api-artifacts': the staging artifact STACK is
+      # staging-streetlives-artifacts and the bucket it creates is
+      # staging-streetlives-api-artifacts (verified against
+      # lib/streetlives-artifact-stack.ts).
+      ARTIFACT_BUCKET: staging-streetlives-api-artifacts
+      PROVENANCE_PREFIX: streetlives-api/migrator/provenance/
+      IMAGE_TAG: ${{ github.sha }}
+
+    steps:
+      - name: Check the dispatch is from develop
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/develop'
+        run: |
+          echo "::error::Publishing is only allowed from develop (ref: ${GITHUB_REF})."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # map.geojson is a Git LFS object and migration 20240523021218 reads
+          # it at runtime; without the LFS smudge the image would carry the
+          # pointer file instead of the neighborhood geometry.
+          lfs: true
+          # Shallow is fine: the image is built from this commit only.
+          fetch-depth: 1
+
+      # Everything up to and including this step runs without any AWS
+      # credentials: the build cannot touch the account, and credentials
+      # arrive only after the image has been built. On pull_request this is
+      # the last step that does anything - the whole dry-run design.
+      #
+      # No --iidfile: the local build's image id is the *config* digest, which
+      # is not the *manifest* digest a registry reports, so it would never
+      # match what ECR holds. The digest of record is captured from the
+      # registry after the push (see "Capture the pushed image digest").
+      - name: Build the migrator image
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --file docker/migrator/Dockerfile \
+            --build-arg SOURCE_COMMIT="$SOURCE_COMMIT" \
+            --tag "$ECR_REPOSITORY:$IMAGE_TAG" \
+            .
+          docker image inspect "$ECR_REPOSITORY:$IMAGE_TAG" --format 'Built {{.Id}}'
+
+      - name: Guard the dispatch inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CONFIRM_ACCOUNT: ${{ github.event.inputs.confirm-account }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_ACCOUNT" != "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::confirm-account input ($CONFIRM_ACCOUNT) does not match the target account ${AWS_ACCOUNT_ID}."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials (publish-only role)
+        if: github.event_name == 'workflow_dispatch'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          # streetlives-infra's identity stack creates this role; its trust
+          # pins the repo's immutable-ID subject plus
+          # environment:STAGING_MIGRATOR. The account checks below fail the
+          # run if the ARN above ever resolves to some other account's role.
+          role-to-assume: arn:aws:iam::804253134887:role/streetlives-api-github-migrator-publisher
+          aws-region: us-east-1
+          audience: sts.amazonaws.com
+
+      - name: Verify the assumed role
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          if [ "$account" != "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::Refusing to publish: authenticated as account $account."
+            exit 1
+          fi
+          arn="$(aws sts get-caller-identity --query Arn --output text)"
+          case "$arn" in
+            "arn:aws:sts::${AWS_ACCOUNT_ID}:assumed-role/streetlives-api-github-migrator-publisher/"*) ;;
+            *)
+              echo "::error::Refusing to publish: assumed role is $arn, expected streetlives-api-github-migrator-publisher."
+              exit 1
+              ;;
+          esac
+          echo "Publishing as $arn"
+
+      - name: Log in to ECR
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin \
+              "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+      - name: Tag with both the SHA and latest
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$registry/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$registry/$ECR_REPOSITORY:latest"
+          docker images --format '{{.Repository}}:{{.Tag}}'
+
+      - name: Push the image
+        id: push
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          pushed_digest="$(docker push "$registry/$ECR_REPOSITORY:$IMAGE_TAG" 2>&1 \
+            | tee /dev/stderr | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' | tail -1)"
+          docker push "$registry/$ECR_REPOSITORY:latest"
+          if [ -z "$pushed_digest" ]; then
+            echo "::error::docker push reported no digest for :$IMAGE_TAG."
+            exit 1
+          fi
+          echo "digest=$pushed_digest" >> "$GITHUB_OUTPUT"
+
+      # The digest of record is the registry's own manifest digest for the SHA
+      # tag after the push, cross-checked against the digest the push itself
+      # reported (docker's push output names repo@sha256:...). Reading it from
+      # ECR - not from the local build, whose image id is a config digest -
+      # means the provenance record describes exactly the bytes in the
+      # registry, and a concurrent overwrite of the tag cannot pass silently.
+      # This step failing must fail the run: a pushed image with no digest
+      # recorded is exactly the "silent publish" the provenance step exists
+      # to prevent.
+      - name: Capture the pushed image digest
+        id: digest
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PUSHED_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          remote_digest="$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" \
+            --query 'imageDetails[0].imageDigest' --output text)"
+          if [ -z "$remote_digest" ] || [ "$remote_digest" = "None" ]; then
+            echo "::error::ECR reported no digest for $ECR_REPOSITORY:$IMAGE_TAG."
+            exit 1
+          fi
+          if [ "$remote_digest" != "$PUSHED_DIGEST" ]; then
+            echo "::error::The digest ECR holds ($remote_digest) is not the digest this run pushed ($PUSHED_DIGEST): the tag moved underneath this publish."
+            exit 1
+          fi
+          echo "digest=$remote_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Write the provenance record
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          IMAGE_DIGEST: ${{ steps.digest.outputs.digest }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          BUILDER_RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IMAGE_DIGEST" ]; then
+            echo "::error::No image digest was captured; refusing to leave a publish without a provenance record."
+            exit 1
+          fi
+          key="${PROVENANCE_PREFIX}${SOURCE_COMMIT}.json"
+          cat > provenance.json <<EOF
+          {
+            "source_commit": "${SOURCE_COMMIT}",
+            "image_repository": "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}",
+            "image_digest": "${IMAGE_DIGEST}",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "builder_run": "${BUILDER_RUN}"
+          }
+          EOF
+          cat provenance.json
+          aws s3api put-object \
+            --bucket "$ARTIFACT_BUCKET" \
+            --key "$key" \
+            --body provenance.json \
+            --content-type application/json \
+            --query VersionId --output text | tee provenance-version.txt
+
+          # Verify the record that landed: read the exact object version back
+          # and require its digest to match what ECR reported. An unreadable
+          # or mismatched record fails the run - there must never be a
+          # pushed image with no readable provenance pointing at it.
+          version="$(cat provenance-version.txt)"
+          aws s3api get-object \
+            --bucket "$ARTIFACT_BUCKET" \
+            --key "$key" \
+            --version-id "$version" \
+            provenance-readback.json >/dev/null
+          stored="$(node -e "console.log(JSON.parse(require('fs').readFileSync('provenance-readback.json','utf8')).image_digest)")"
+          if [ "$stored" != "$IMAGE_DIGEST" ]; then
+            echo "::error::Provenance record does not match the pushed digest: $stored vs ${IMAGE_DIGEST}."
+            exit 1
+          fi
+          echo "Provenance recorded at s3://${ARTIFACT_BUCKET}/${key} (version $version)"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "### Staging migrator image published"
+              echo ""
+              echo "- Commit: \`${{ github.sha }}\`"
+              echo "- Repository: \`${{ env.ECR_REPOSITORY }}\`"
+              echo "- Digest: \`${{ steps.digest.outputs.digest }}\`"
+              echo "- Provenance: \`s3://${{ env.ARTIFACT_BUCKET }}/${{ env.PROVENANCE_PREFIX }}${{ github.sha }}.json\`"
+              echo ""
+              echo "Publishing deploys nothing and migrates nothing. To run a"
+              echo "migration task, streetlives-infra pins the migration"
+              echo "stack's ImageTagParam to the digest recorded above (see"
+              echo "docker/migrator/README.md)."
+            else
+              echo "### Staging migrator image built (dry run, nothing pushed)"
+              echo ""
+              echo "Images are published only by deliberate dispatch from"
+              echo "develop; this pull_request run only validated the build."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
