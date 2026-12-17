@@ -158,6 +158,14 @@ describe('the staging migrator publish workflow', () => {
     expect(raw).not.toMatch(/secretsmanager|describe-db-instances|modify-db-instance/);
     // The workflow itself must never run a migration.
     expect(raw).not.toMatch(/db:migrate/);
+    // The migrator ECR repository is immutable, and the release gate pins
+    // digests, never mutable tags - so a 'latest' tag can only ever be
+    // pushed once, on the first run, and every later publish would fail
+    // with a tag-immutability error. Run 50145926304 failed exactly this
+    // way, so the workflow must never tag or push 'latest' as an image
+    // reference. (Prose comments may mention 'latest' to explain this
+    // rule; only docker commands are forbidden.)
+    expect(raw).not.toMatch(/docker\s+(?:tag|push)\b[^\n]*:latest\b/);
   });
 
   it('never interpolates a dispatch input or secret into a script', () => {
