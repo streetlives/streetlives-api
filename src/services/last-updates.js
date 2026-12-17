@@ -1,71 +1,70 @@
 import models from '../models';
 
-const LAST_VALIDATED_DATE_FOR_LOCATION_BASE_QUERY = ` 
-    select max(metadata.created_at) as "lastValidatedDateForLocation"
-    from locations
-    left join service_at_locations sal on sal.location_id = locations.id
-    left join services on sal.service_id = services.id
-    left join service_languages on service_languages.service_id = services.id
-    left join holiday_schedules on holiday_schedules.service_id = services.id
-    left join service_areas on service_areas.service_id = services.id
-    left join eligibility on eligibility.service_id = services.id
-    left join service_taxonomy_specific_attributes 
-      on service_taxonomy_specific_attributes.service_id = services.id
-    left join required_documents on required_documents.service_id = services.id
-    left join documents_infos on documents_infos.service_id = services.id
-    left join phones on (phones.service_id = services.id or phones.location_id = locations.id)
-    left join event_related_info on 
-      (event_related_info.service_id = services.id or 
-        event_related_info.location_id = locations.id)
-    left join accessibility_for_disabilities on 
-      accessibility_for_disabilities.location_id = locations.id
-    join metadata on (
-      (metadata.resource_table = 'locations' 
-        and metadata.resource_id = locations.id) or
-      (metadata.resource_table = 'accessibility_for_disabilities' and 
-        metadata.resource_id = accessibility_for_disabilities.id) or
-      (metadata.resource_table = 'service_languages' and 
-        metadata.resource_id = service_languages.id) or
-      (metadata.resource_table = 'holiday_schedules' and 
-        metadata.resource_id = holiday_schedules.id) or
-      (metadata.resource_table = 'service_areas' and 
-        metadata.resource_id = service_areas.id) or
-      (metadata.resource_table = 'eligibility' and 
-        metadata.resource_id = eligibility.id) or
-      (metadata.resource_table = 'service_taxonomy_specific_attributes' and 
-        metadata.resource_id = service_taxonomy_specific_attributes.id) or
-      (metadata.resource_table = 'required_documents' and 
-        metadata.resource_id = required_documents.id) or
-      (metadata.resource_table = 'documents_infos' and 
-        metadata.resource_id = documents_infos.id) or
-      (metadata.resource_table = 'phones' and 
-        metadata.resource_id = phones.id) or
-      (metadata.resource_table = 'event_related_info' and 
-        metadata.resource_id = event_related_info.id) or
-      (metadata.resource_table = 'services' and 
-        metadata.resource_id = services.id)
-    )
-    where locations.id = $1
+// The latest audited change to a location or anything hanging off it: its services and their
+// languages, holiday hours, service areas, eligibility, attributes, documents, phones and event
+// info, and its own accessibility, phones and event info. Same result as the database function
+// get_last_validated_date_for_location().
+//
+// It lists those rows' ids first and then looks up each one's audit rows through the
+// metadata_resource_id index. The query it replaces joined every child table at once and matched
+// metadata on a chain of ORs, which multiplies a location's child rows together: for the largest
+// locations Postgres compared over 100 million row pairs, took 47 s and hit production's 30 s
+// statement timeout, so /locations-by-slug answered 500 for them. The lateral lookup is what keeps
+// the plan on the index; a plain join to metadata lets the planner fall back to hashing the whole
+// table.
+const LAST_VALIDATED_DATE_FOR_LOCATION_QUERY = `
+  with location_services as (
+    select service_id as id from service_at_locations where location_id = $1
+  ),
+  audited as (
+    select 'locations' as resource_table, $1::uuid as resource_id
+    union all
+    select 'services', id from location_services
+    union all
+    select 'accessibility_for_disabilities', id
+      from accessibility_for_disabilities where location_id = $1
+    union all
+    select 'service_languages', id
+      from service_languages where service_id in (select id from location_services)
+    union all
+    select 'holiday_schedules', id
+      from holiday_schedules where service_id in (select id from location_services)
+    union all
+    select 'service_areas', id
+      from service_areas where service_id in (select id from location_services)
+    union all
+    select 'eligibility', id
+      from eligibility where service_id in (select id from location_services)
+    union all
+    select 'service_taxonomy_specific_attributes', id
+      from service_taxonomy_specific_attributes
+      where service_id in (select id from location_services)
+    union all
+    select 'required_documents', id
+      from required_documents where service_id in (select id from location_services)
+    union all
+    select 'documents_infos', id
+      from documents_infos where service_id in (select id from location_services)
+    union all
+    select 'phones', id
+      from phones where service_id in (select id from location_services) or location_id = $1
+    union all
+    select 'event_related_info', id
+      from event_related_info
+      where service_id in (select id from location_services) or location_id = $1
+  )
+  select max(latest.created_at) as "lastValidatedDateForLocation"
+  from audited
+  cross join lateral (
+    select max(metadata.created_at) as created_at
+    from metadata
+    where metadata.resource_id = audited.resource_id
+      and metadata.resource_table = audited.resource_table
+  ) latest
 `;
 
 export const getLastValidatedDateForLocation = async locationId => models.sequelize.query(
-  // Here's what's going on with this query:
-  // We use CTE in order to execute a less expensive query,
-  // by adding AND clause to the where statement.
-  // Then we use case expression,
-  // so that we execute more expensive query conditionally
-  // if the less expensive query failed to find a result.
-  `
-  with last_validated_date_for_location as (
-    ${LAST_VALIDATED_DATE_FOR_LOCATION_BASE_QUERY}
-    AND metadata.created_at > now() - interval '1 year'
-  ) select 
-    case 
-      when "lastValidatedDateForLocation" is not null then "lastValidatedDateForLocation" 
-      else (${LAST_VALIDATED_DATE_FOR_LOCATION_BASE_QUERY})
-    end
-  from last_validated_date_for_location
-    `,
+  LAST_VALIDATED_DATE_FOR_LOCATION_QUERY,
   {
     bind: [locationId],
     type: models.Sequelize.QueryTypes.SELECT,
