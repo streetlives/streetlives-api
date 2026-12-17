@@ -38,13 +38,19 @@ WORKDIR /app
 # does not yet list it - the open artifact-publisher PR adds it for the Lambda
 # handler. Installing it --no-save keeps package.json/package-lock.json
 # untouched while matching the SDK generation the lockfile already pins for
-# the other @aws-sdk packages (3.812.x), so the container and the Lambda agree
-# on one SDK family. --ignore-scripts because no installed package needs its
+# the other @aws-sdk packages: the version is pinned EXACTLY (3.812.0), not
+# a caret range, because a caret silently floats to the SDK's newest 3.x at
+# build time - which resolved to a client whose own dependency tree was not
+# yet fully published (ETARGET on @aws-sdk/credential-provider-sso during the
+# first publish attempts; the AWS SDK publishes dozens of packages in waves).
+# An exact pin keeps the container and the Lambda on one SDK family and makes
+# the build reproducible.
+# --ignore-scripts because no installed package needs its
 # lifecycle hooks (and `pre-commit` would otherwise try to touch git config).
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund \
   && npm install --ignore-scripts --no-save --no-audit --no-fund \
-    @aws-sdk/client-secrets-manager@^3.812.0
+    @aws-sdk/client-secrets-manager@3.812.0
 
 # -----------------------------------------------------------------------------
 # Stage 2: the runtime image.
