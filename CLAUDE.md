@@ -267,6 +267,7 @@ invalidation since. They have no expiry, so they also keep using storage until t
 | `DATABASE_SSL` | host-dependent | `false` disables TLS for a non-RDS development host; ignored for RDS and in production |
 | `DATABASE_SSL_CA_PATH` | `src/certs/rds-us-east-1-bundle.pem` | RDS roots added to Node's public ones |
 | `DATABASE_SSL_CA` | — | The same bundle inline, if a path is inconvenient |
+| `DATABASE_SECRET_ARN` | — | Lambda-only. When set, database credentials are loaded from this Secrets Manager secret (RDS-managed JSON: `username`/`password`) at cold start. Existing `DATABASE_USER`/`DATABASE_PASSWORD` env vars, if set, take precedence; `DATABASE_HOST` is never taken from the secret |
 | `OPENAI_API_KEY` | — | Required for comment highlights |
 | `SLACK_WEBHOOK_URL` | — | Optional Slack notifications |
 | `ADMIN_GROUP_NAME` | `StreetlivesAdmins` | Cognito group for admin users |
