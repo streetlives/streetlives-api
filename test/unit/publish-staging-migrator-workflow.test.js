@@ -52,7 +52,7 @@ const AWS_CAPABLE_STEPS = [
   'Configure AWS credentials (publish-only role)',
   'Verify the assumed role',
   'Log in to ECR',
-  'Tag with both the SHA and latest',
+  'Tag with the registry-hosted SHA tag',
   'Push the image',
   'Capture the pushed image digest',
   'Write the provenance record',

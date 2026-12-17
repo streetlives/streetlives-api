@@ -110,8 +110,9 @@ Notes:
 `.github/workflows/publish-staging-migrator.yml` is **publish-only**:
 
 - `workflow_dispatch` (from `develop`, protected by the `STAGING_MIGRATOR`
-  GitHub environment) builds the image, pushes it to ECR tagged with both the
-  git SHA and `latest`, captures the registry's manifest digest, and writes a
+  GitHub environment) builds the image, pushes it to ECR tagged with the
+  git SHA (the repository's tags are immutable, so no `latest` tag is
+  written), captures the registry's manifest digest, and writes a
   provenance record:
 
   ```
