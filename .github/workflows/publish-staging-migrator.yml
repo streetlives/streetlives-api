@@ -3,7 +3,8 @@
 # What this workflow is, and deliberately is not:
 #   - It builds docker/migrator and pushes it to the private staging ECR repo
 #     (staging-streetlives-migrator, account 804253134887, us-east-1), tagged
-#     with the git SHA and latest.
+#     with the git SHA (the repository's tags are immutable, so no
+#     'latest' tag is ever written).
 #   - It writes a provenance JSON record to S3 (bucket staging-streetlives-api-artifacts,
 #     key streetlives-api/migrator/provenance/<sha>.json) so an operator can
 #     trace exactly which commit produced the digest a Fargate task pinned.
@@ -194,13 +195,12 @@ jobs:
             | docker login --username AWS --password-stdin \
               "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-      - name: Tag with both the SHA and latest
+      - name: Tag with the registry-hosted SHA tag
         if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
           docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$registry/$ECR_REPOSITORY:$IMAGE_TAG"
-          docker tag "$ECR_REPOSITORY:$IMAGE_TAG" "$registry/$ECR_REPOSITORY:latest"
           docker images --format '{{.Repository}}:{{.Tag}}'
 
       - name: Push the image
@@ -209,9 +209,14 @@ jobs:
         run: |
           set -euo pipefail
           registry="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          # Only the SHA tag is pushed - never 'latest'. The migrator ECR
+          # repository is configured with IMMUTABLE tags (the release gate
+          # pins digests, never mutable tags), so an overwriting 'latest'
+          # push fails the publish on the second run onward - the first run
+          # already burned that tag on a pre-fix image. A SHA tag is unique
+          # per commit and can never collide.
           pushed_digest="$(docker push "$registry/$ECR_REPOSITORY:$IMAGE_TAG" 2>&1 \
             | tee /dev/stderr | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' | tail -1)"
-          docker push "$registry/$ECR_REPOSITORY:latest"
           if [ -z "$pushed_digest" ]; then
             echo "::error::docker push reported no digest for :$IMAGE_TAG."
             exit 1
