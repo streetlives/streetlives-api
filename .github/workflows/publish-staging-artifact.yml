@@ -59,6 +59,18 @@ jobs:
             exit 1
           fi
 
+      # STREET-29: the publish job must stay attached to the protected
+      # environment. This local check needs no token and no network: if the
+      # environment reference ever disappears from this workflow, a dispatch
+      # would run with no reviewer gate at all, and this step fails it. The
+      # live reviewer/policy checks run on an operator's workstation (see
+      # docs/staging-artifacts-protection.md); the runner's job token cannot
+      # read repository settings, so they are --offline here by design.
+      - name: Verify the publish job targets the protected environment
+        run: |
+          set -euo pipefail
+          node scripts/check-staging-artifacts-env.mjs --offline --env-name STAGING_ARTIFACTS
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
