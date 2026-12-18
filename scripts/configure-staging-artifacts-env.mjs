@@ -8,7 +8,7 @@
 // What it configures, idempotently:
 //   * the environment exists,
 //   * required reviewers: exactly the logins in --reviewers,
-//   * deployment branch policy: exactly ["develop"] (custom branch policy,
+//   * deployment branch policy: exactly ["staging"] (custom branch policy,
 //     never a wildcard, never "all protected branches"),
 //   * nothing else: no wait timer is added (one already set is preserved),
 //     no tag protection pattern is ever added, and no admin/self-approval

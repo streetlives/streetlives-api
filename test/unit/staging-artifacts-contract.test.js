@@ -117,13 +117,13 @@ const actionsSub = (script, context) => script.replace(ACTIONS_EXPRESSION, (whol
 });
 
 // The stub git answers the two lookups the publish path makes: the commit
-// being published and develop's remote tip.
+// being published and staging's remote tip.
 const GIT_STUB = [
   '#!/bin/bash',
   'printf \'%s\\n\' "git $*" >> "$CALLS_LOG"',
   'case "$1 $2" in',
   `  "rev-parse HEAD") printf '%s\\n' "\${HEAD_SHA-${SHA}}" ;;`,
-  `  "ls-remote origin") printf '%s\\t%s\\n' "\${TIP_SHA-${SHA}}" "refs/heads/develop" ;;`,
+  `  "ls-remote origin") printf '%s\\t%s\\n' "\${TIP_SHA-${SHA}}" "refs/heads/staging" ;;`,
   '  *) echo "unexpected git call: $*" >&2; exit 9 ;;',
   'esac',
   '',
@@ -248,20 +248,20 @@ describe('the publish workflow shape', () => {
   });
 });
 
-describe('the develop-only dispatch gates', () => {
-  const refGuard = stepNamed('Check the dispatch is from develop');
-  const tipGuard = stepNamed('Check the dispatch is for the tip of develop');
+describe('the staging-only dispatch gates', () => {
+  const refGuard = stepNamed('Check the dispatch is from staging');
+  const tipGuard = stepNamed('Check the dispatch is for the tip of staging');
 
-  it('fails a dispatch that is not from develop', () => {
-    expect(refGuard.if).toBe("github.ref != 'refs/heads/develop'");
-    // On develop the guard is skipped and the dispatch proceeds; from any
+  it('fails a dispatch that is not from staging', () => {
+    expect(refGuard.if).toBe("github.ref != 'refs/heads/staging'");
+    // On staging the guard is skipped and the dispatch proceeds; from any
     // other ref the guard runs, and it exits 1.
-    expect(evaluate(refGuard.if, { github: { ref: 'refs/heads/develop' } })).toBe(false);
-    expect(evaluate(refGuard.if, { github: { ref: 'refs/heads/master' } })).toBe(true);
+    expect(evaluate(refGuard.if, { github: { ref: 'refs/heads/staging' } })).toBe(false);
+    expect(evaluate(refGuard.if, { github: { ref: 'refs/heads/develop' } })).toBe(true);
     expect(refGuard.run).toContain('exit 1');
   });
 
-  it('fails a dispatch whose commit is no longer the tip of develop', () => {
+  it('fails a dispatch whose commit is no longer the tip of staging', () => {
     const run = workspace();
     const context = contextWith({});
 
@@ -270,13 +270,13 @@ describe('the develop-only dispatch gates', () => {
 
     const stale = run.run({ step: tipGuard, context, env: { TIP_SHA: NEWER_SHA } });
     expect(stale.status).toBe(1);
-    expect(stale.stderr).toContain('::error::develop has moved on');
+    expect(stale.stderr).toContain('::error::staging has moved on');
   });
 
   it('checks both before any AWS credentials exist, and builds before them too', () => {
     const credentials = stepIndex('Configure AWS credentials (publish-only role)');
-    expect(stepIndex('Check the dispatch is from develop')).toBeLessThan(credentials);
-    expect(stepIndex('Check the dispatch is for the tip of develop')).toBeLessThan(credentials);
+    expect(stepIndex('Check the dispatch is from staging')).toBeLessThan(credentials);
+    expect(stepIndex('Check the dispatch is for the tip of staging')).toBeLessThan(credentials);
     expect(stepIndex('Build and validate the package')).toBeLessThan(credentials);
   });
 });

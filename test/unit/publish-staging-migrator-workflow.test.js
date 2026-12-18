@@ -31,9 +31,9 @@ const PULL_REQUEST = 'pull_request';
 const ENVIRONMENT_EXPRESSION =
   "${{ github.event_name == 'workflow_dispatch' && 'STAGING_MIGRATOR' || '' }}";
 
-// The stale-publish guard: dispatches may only come from develop.
-const DEVELOP_ONLY_GUARD =
-  "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/develop'";
+// The stale-publish guard: dispatches may only come from staging.
+const STAGING_ONLY_GUARD =
+  "github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/staging'";
 
 // A step with no `if:` runs; one with `if:` runs when the condition holds.
 // GitHub skips every step after a failed one unless the condition opts back in
@@ -104,9 +104,9 @@ describe('the staging migrator publish workflow', () => {
     });
   });
 
-  it('refuses to publish a non-develop ref on dispatch', () => {
-    const guard = stepNamed('Check the dispatch is from develop');
-    expect(guard.if).toBe(DEVELOP_ONLY_GUARD);
+  it('refuses to publish a non-staging ref on dispatch', () => {
+    const guard = stepNamed('Check the dispatch is from staging');
+    expect(guard.if).toBe(STAGING_ONLY_GUARD);
   });
 
   it('guards the identity before any AWS call that can mutate', () => {

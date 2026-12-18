@@ -26,7 +26,7 @@ assume the role at all.
 environment, idempotently:
 
 1. **Required reviewers** — exactly the logins given via `--reviewers` (comma-separated).
-2. **Deployment branch policy** — custom policy mode, containing exactly `develop`. Never a
+2. **Deployment branch policy** — custom policy mode, containing exactly `staging`. Never a
    wildcard (`*`), never "all protected branches". A dispatch from any other branch cannot
    even enter the environment.
 3. **The environment exists.**
@@ -46,7 +46,7 @@ What it deliberately does **not** configure:
 
 Unmanaged settings are never removed: the environment PUT sends the managed fields plus the
 preserved ones it read, and the branch policy converge only deletes policies it finds in the
-list that are not `develop`.
+list that are not `staging`.
 
 ## Prerequisites
 
@@ -71,8 +71,8 @@ Base URL `https://api.github.com`, header `Accept: application/vnd.github+json`,
 | read | `GET /users/{login}` (one per reviewer) | Resolve logins to numeric user ids |
 | read | `GET /repos/{repo}/environments/{env}/deployment-branch-policy?per_page=100` | Existing branch policy names |
 | write | `PUT /repos/{repo}/environments/{env}` | Upsert environment: reviewers (as `{"type":"User","id":<numeric>}`), `deployment_branch_policy: {"protected_branches": false, "custom_branch_policies": true}`, preserved unmanaged fields |
-| write | `POST /repos/{repo}/environments/{env}/deployment-branch-policy` (only if `develop` is missing) | `{"name": "develop"}` |
-| write | `DELETE /repos/{repo}/environments/{env}/deployment-branch-policy/{pattern}` (one per extra policy found) | Converge on develop-only |
+| write | `POST /repos/{repo}/environments/{env}/deployment-branch-policy` (only if `staging` is missing) | `{"name": "staging"}` |
+| write | `DELETE /repos/{repo}/environments/{env}/deployment-branch-policy/{pattern}` (one per extra policy found) | Converge on staging-only |
 | verify | `GET /repos/{repo}/environments/{env}` + the branch-policy list | Re-read the applied state |
 
 Equivalent `gh api` commands an operator can run by hand:
@@ -92,11 +92,11 @@ gh api -X PUT "repos/$REPO/environments/$ENV" --input - <<'EOF'
 }
 EOF
 
-# Restrict to develop exactly
+# Restrict to staging exactly
 gh api -X POST "repos/$REPO/environments/$ENV/deployment-branch-policy" \
-  -f name=develop
+  -f name=staging
 
-# Remove any policy that is not develop (repeat per name from the list below)
+# Remove any policy that is not staging (repeat per name from the list below)
 gh api "repos/$REPO/environments/$ENV/deployment-branch-policy?per_page=100"
 gh api -X DELETE "repos/$REPO/environments/$ENV/deployment-branch-policy/<pattern>"
 ```
@@ -183,7 +183,7 @@ and re-apply afterwards.
 
 ## What to verify after a publish
 
-The publish workflow itself already enforces its own safeguards (develop-tip dispatch,
+The publish workflow itself already enforces its own safeguards (staging-tip dispatch,
 publish-only OIDC role, account confirmation, checksum verification); nothing in this
 tooling weakens them. After the first post-protection publish, confirm in the run log that
 the job waited on the `STAGING_ARTIFACTS` environment before any `s3api put-object` appeared.

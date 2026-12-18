@@ -18,7 +18,7 @@
 # Trigger design: dispatch-only for publishing, plus a PR-path dry-run build
 # (build the image, push nothing). An image that can migrate a database schema
 # is published only deliberately:
-#   - `workflow_dispatch` from develop, gated by the protected
+#   - `workflow_dispatch` from staging, gated by the protected
 #     STAGING_MIGRATOR GitHub environment, whose required reviewers approve
 #     each publish.
 #   - On pull_request, the workflow builds the image and stops before any AWS
@@ -108,10 +108,10 @@ jobs:
       IMAGE_TAG: ${{ github.sha }}
 
     steps:
-      - name: Check the dispatch is from develop
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/develop'
+      - name: Check the dispatch is from staging
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/staging'
         run: |
-          echo "::error::Publishing is only allowed from develop (ref: ${GITHUB_REF})."
+          echo "::error::Publishing is only allowed from staging (ref: ${GITHUB_REF})."
           exit 1
 
       - name: Checkout
@@ -320,6 +320,6 @@ jobs:
               echo "### Staging migrator image built (dry run, nothing pushed)"
               echo ""
               echo "Images are published only by deliberate dispatch from"
-              echo "develop; this pull_request run only validated the build."
+              echo "staging; this pull_request run only validated the build."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
