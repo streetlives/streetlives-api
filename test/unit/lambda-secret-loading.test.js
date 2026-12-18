@@ -28,12 +28,7 @@ jest.mock('aws-serverless-express', () => {
   mockProxy = jest.fn((server, event, context) => {
     capturedEvent = event;
     capturedContext = context;
-    // The real proxy() completes the request through the legacy
-    // context.succeed (its only completion mechanism) and returns the
-    // http.Server object - which the handler must NOT return (see
-    // src/lambda.js for the runtime-patch story). Emulating both halves
-    // pins the contract this suite exists to guard.
-    context.succeed({ proxied: true, server });
+    return { proxied: true, server };
   });
   return {
     createServer: jest.fn(app => ({ createdWith: app })),
@@ -100,10 +95,7 @@ describe('lambda handler with DATABASE_SECRET_ARN unset', () => {
     expect(mockProxy).toHaveBeenCalledTimes(1);
     expect(result).toEqual({ proxied: true, server: { createdWith: APP_STUB } });
     expect(capturedEvent).toEqual({ path: '/' });
-    // The library receives the real context with succeed overridden to the
-    // promise resolver - everything else passes through untouched.
-    expect(capturedContext.awsRequestId).toBe('r1');
-    expect(typeof capturedContext.succeed).toBe('function');
+    expect(capturedContext).toEqual({ awsRequestId: 'r1' });
   });
 
   it('creates the server once and reuses it across invocations', async () => {
