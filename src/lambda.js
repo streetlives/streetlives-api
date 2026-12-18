@@ -133,11 +133,38 @@ const createServer = () => {
   return server;
 };
 
+// aws-serverless-express 3.x proxy() is callback-shaped: it completes every
+// request by calling the legacy context.succeed() - its ONLY completion
+// mechanism, three call sites, no context.fail - and its return value is the
+// http.Server object, not a response or promise. That was harmless on Node
+// runtimes that honored the legacy context methods and ignored a handler's
+// non-promise return value, which is every runtime before the nodejs18.x
+// sandbox patch that rolled out as nodejs:18.v106 on 2026-12-18 (observed:
+// old staging 502ing on every request from cold-started sandboxes, the
+// handler's return value serialized as the response - a raw http.Server
+// dump; warm containers on pre-v106 sandboxes kept serving 200s, which is
+// the only reason production is still up).
+//
+// On the patched runtime the returned value wins, so returning proxy()'s
+// Server object makes Lambda answer with a Server dump and API Gateway
+// return 502. The fix is to never return proxy()'s value: resolve a promise
+// when the library calls context.succeed, which it still does on both
+// runtime generations. The real context object is handed to the library
+// unchanged apart from the overridden succeed - its JSON.stringify shape
+// (the x-apigateway-context header) is identical, since JSON.stringify
+// drops the function property either way.
+const proxyResponse = (server, event, context) => new Promise((resolve) => {
+  context.succeed = resolve;
+  // The Server object proxy() returns is deliberately dropped: the promise
+  // above is the handler's completion from here on.
+  awsServerlessExpress.proxy(server, event, context);
+});
+
 exports.handler = async (event, context) => {
   const secretArn = process.env.DATABASE_SECRET_ARN;
   try {
     if (secretArn) await loadSecret(secretArn);
-    return awsServerlessExpress.proxy(createServer(), event, context);
+    return await proxyResponse(createServer(), event, context);
   } catch (err) {
     return errorResponse(secretArn);
   }
