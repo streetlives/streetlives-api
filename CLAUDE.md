@@ -284,3 +284,16 @@ invalidation since. They have no expiry, so they also keep using storage until t
 | `CACHE_TTL_SECONDS` | 0 | 0 keeps entries until a write invalidates them; a positive value caps their lifetime as a safety net |
 | `CACHE_KEY_PREFIX` | — | Namespaces keys; a never-used value starts with an empty cache (see "Response cache") |
 | `CACHE_CONNECT_TIMEOUT_MS` / `CACHE_COMMAND_TIMEOUT_MS` | 1000 / 250 | Bounds on what a slow cache can add to a request |
+
+## Agent operational boundaries
+
+These boundaries bind every AI agent working in this repository (`.cursor/rules/boundary-rules.mdc` carries the full text):
+
+- Work only on agent-created `mason/*` feature branches. Never commit, push, merge, reset or delete `master`, `develop`, `main`, `staging` or another person's branch without explicit, action-specific user approval. A merge/push to `develop` deploys old staging; `master` requests a production release.
+- Do not edit the team's workflows or actions (`deploy-prod.yml`, `deploy-test-on-develop-merge.yml`, `ci.yml`, `.github/actions/*`) without explicit approval; creating a new workflow that reaches the same protected environment is not a workaround.
+- Our staging publishers (`publish-staging-artifact.yml`, `publish-staging-migrator.yml`) are edited only on `mason/*` branches for review; coordinate with open PRs first.
+- AWS work is scoped to the new staging account `804253134887`. Production and old staging (`710263499164`) require explicit, action-specific authorization.
+- Ask before any deployment, workflow dispatch/rerun, migration, database mutation, GitHub environment/secret/reviewer change, merge or approval. Never approve a required-reviewer gate yourself.
+- Never print, commit or place secret values in logs, PRs or chat.
+
+**Why:** the 2026-12-18 old-staging outage — an async Lambda handler ([#274](https://github.com/streetlives/streetlives-api/pull/274), [#292](https://github.com/streetlives/streetlives-api/pull/292)) passed every test gate, deployed, and 502/504'd all traffic on the patched `nodejs18.x` runtime; [#294](https://github.com/streetlives/streetlives-api/pull/294) reverted it. Passing tests do not prove Lambda runtime compatibility.
