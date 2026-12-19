@@ -10,7 +10,7 @@
 //     (a purely local check - no network),
 //   * the environment exists and carries the required reviewers (an empty
 //     reviewer list is reported as a warning),
-//   * the deployment branch policy is exactly develop-only (no wildcard, no
+//   * the deployment branch policy is exactly staging-only (no wildcard, no
 //     all-branches mode),
 //   * no tag protection patterns are set.
 //

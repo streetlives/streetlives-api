@@ -157,14 +157,14 @@ describe('the shared core: the call plan', () => {
     expect(verify.every(step => step.call.method === 'GET')).toBe(true);
   });
 
-  it('plans the develop policy add only when the current list lacks it', () => {
+  it('plans the staging policy add only when the current list lacks it', () => {
     const withExtras = writeCalls({
       repo,
       envName,
       logins: reviewers,
       current: {
         reviewerIds: { alice: 111, bob: 222 },
-        branchPolicyNames: ['develop', 'feature-x'],
+        branchPolicyNames: ['staging', 'feature-x'],
         environment: compliantEnvironment(),
       },
     });
@@ -196,7 +196,7 @@ describe('the shared core: the call plan', () => {
       logins: reviewers,
       current: {
         reviewerIds: { alice: 111, bob: 222 },
-        branchPolicyNames: ['develop'],
+        branchPolicyNames: ['staging'],
         environment: env,
       },
     }).map(step => step.call);
@@ -213,7 +213,7 @@ describe('the shared core: the call plan', () => {
       logins: reviewers,
       current: {
         reviewerIds: { alice: 111 },
-        branchPolicyNames: ['develop'],
+        branchPolicyNames: ['staging'],
         environment: env,
       },
     }).map(step => step.call);
@@ -275,13 +275,13 @@ describe('the gh transport', () => {
 
   it('sends the JSON body on stdin to the injected spawn', () => {
     let seenOptions = null;
-    ghFetch({ method: 'PUT', path: '/x', body: { name: 'develop' } }, {
+    ghFetch({ method: 'PUT', path: '/x', body: { name: 'staging' } }, {
       spawnSyncFn: (cmd, args, options) => {
         seenOptions = options;
         return { status: 0, stdout: 'HTTP/2 200\n\n{}\n' };
       },
     });
-    expect(seenOptions.input).toBe('{"name":"develop"}');
+    expect(seenOptions.input).toBe('{"name":"staging"}');
   });
 
   it('httpsFetch refuses without a token and resolves errors instead of rejecting', async () => {
@@ -348,7 +348,7 @@ describe('the apply flow (injected gh, no subprocess)', () => {
       'GET /users/alice': { ok: true, status: 200, json: { login: 'alice', id: 111 } },
       'GET /users/bob': { ok: true, status: 200, json: { login: 'bob', id: 222 } },
       [`GET ${paths.branchPolicyList(repo, envName)}?per_page=100`]: {
-        ok: true, status: 200, json: [{ name: 'develop', id: 9 }],
+        ok: true, status: 200, json: [{ name: 'staging', id: 9 }],
       },
       [`PUT ${paths.environment(repo, envName)}`]: { ok: true, status: 200, json: {} },
     };
@@ -360,7 +360,7 @@ describe('the apply flow (injected gh, no subprocess)', () => {
     expect(result.exitCode).toBe(0);
     const methods = calls.map(call => call.method);
     expect(methods).toEqual(['GET', 'GET', 'GET', 'GET', 'PUT', 'GET']);
-    // Idempotence: develop already listed, so no POST; no extras, so no DELETE.
+    // Idempotence: staging already listed, so no POST; no extras, so no DELETE.
     expect(methods).not.toContain('POST');
     expect(methods).not.toContain('DELETE');
     // The PUT carries the resolved numeric ids.
@@ -373,7 +373,7 @@ describe('the apply flow (injected gh, no subprocess)', () => {
     expect(calls.filter(call => call.method !== 'GET' && call.method !== 'PUT')).toEqual([]);
   });
 
-  it('adds develop and removes extras when the policy list has drifted', () => {
+  it('adds staging and removes extras when the policy list has drifted', () => {
     const calls = [];
     const responses = {
       [`GET ${paths.environment(repo, envName)}`]: {
@@ -397,7 +397,7 @@ describe('the apply flow (injected gh, no subprocess)', () => {
 
     expect(result.exitCode).toBe(0);
     expect(calls.filter(call => call.method === 'POST')
-      .every(call => call.body.name === 'develop')).toBe(true);
+      .every(call => call.body.name === 'staging')).toBe(true);
     const deletes = calls.filter(call => call.method === 'DELETE').map(call => call.path);
     expect(deletes).toEqual([
       `${paths.branchPolicyList(repo, envName)}/master`,
@@ -505,11 +505,11 @@ describe('evaluateEnvironment', () => {
     const findings = evaluateEnvironment(compliantEnvironment(), {
       requiredReviewers: reviewers,
       envName,
-      branchPolicy: [{ name: 'develop', id: 9 }],
+      branchPolicy: [{ name: 'staging', id: 9 }],
     });
     expect(findingsHaveViolations(findings)).toBe(false);
     expect(findings.some(f => f.level === 'ok' && /alice, bob/.test(f.message))).toBe(true);
-    expect(findings.some(f => f.level === 'ok' && /exactly develop/.test(f.message))).toBe(true);
+    expect(findings.some(f => f.level === 'ok' && /exactly staging/.test(f.message))).toBe(true);
   });
 
   it('warns when no reviewers are configured at all (not a violation)', () => {
@@ -548,7 +548,7 @@ describe('evaluateEnvironment', () => {
       branchPolicy: [{ name: '*', id: 9 }],
     });
     expect(findings.some(f => f.level === 'violation'
-      && /must be exactly \["develop"\], found \["\*"\]/.test(f.message))).toBe(true);
+      && /must be exactly \["staging"\], found \["\*"\]/.test(f.message))).toBe(true);
   });
 
   it('reports all-branch modes as violations even without a policy list', () => {
@@ -666,7 +666,7 @@ describe('the configure CLI (subprocess, network-free modes only)', () => {
     expect(result.stdout).toContain('PUT /repos/x/y/environments/STAGING_ARTIFACTS');
     expect(result.stdout)
       .toContain('POST /repos/x/y/environments/STAGING_ARTIFACTS/deployment-branch-policy');
-    expect(result.stdout).toContain('"name": "develop"');
+    expect(result.stdout).toContain('"name": "staging"');
     expect(result.stdout).toContain('Post-apply verification checklist:');
     expect(result.stdout).toContain('node scripts/check-staging-artifacts-env.mjs');
     // No token ever appears, and no bypass fields are ever planned.
@@ -761,7 +761,7 @@ describe('the check CLI (subprocess, offline and fixture modes only)', () => {
     const dir = tmp();
     const fixture = writeFixture(dir, 'compliant.json', JSON.stringify({
       environment: compliantEnvironment(),
-      branchPolicy: [{ name: 'develop', id: 9 }],
+      branchPolicy: [{ name: 'staging', id: 9 }],
     }));
     const result = spawnNode(CHECK, [
       '--fixture', fixture, '--reviewers', 'alice,bob', '--repo', 'x/y',
@@ -778,7 +778,7 @@ describe('the check CLI (subprocess, offline and fixture modes only)', () => {
     env.protection_rules[0].reviewers = env.protection_rules[0].reviewers.slice(0, 1);
     const fixture = writeFixture(dir, 'missing.json', JSON.stringify({
       environment: env,
-      branchPolicy: [{ name: 'develop', id: 9 }],
+      branchPolicy: [{ name: 'staging', id: 9 }],
     }));
     const result = spawnNode(CHECK, [
       '--fixture', fixture, '--reviewers', 'alice,bob',
@@ -794,7 +794,7 @@ describe('the check CLI (subprocess, offline and fixture modes only)', () => {
     env.protection_rules = [];
     const fixture = writeFixture(dir, 'empty.json', JSON.stringify({
       environment: env,
-      branchPolicy: [{ name: 'develop', id: 9 }],
+      branchPolicy: [{ name: 'staging', id: 9 }],
     }));
     const result = spawnNode(CHECK, ['--fixture', fixture], { cwd: ROOT });
 
@@ -811,7 +811,7 @@ describe('the check CLI (subprocess, offline and fixture modes only)', () => {
     const result = spawnNode(CHECK, ['--fixture', fixture], { cwd: ROOT });
 
     expect(result.status).toBe(1);
-    expect(result.stdout).toMatch(/must be exactly \["develop"\], found \["\*"\]/);
+    expect(result.stdout).toMatch(/must be exactly \["staging"\], found \["\*"\]/);
   });
 
   it('with --fixture: tag protection patterns exit 1', () => {
@@ -843,7 +843,7 @@ describe('the check CLI (subprocess, offline and fixture modes only)', () => {
     );
     const fixture = writeFixture(dir, 'compliant.json', JSON.stringify({
       environment: compliantEnvironment(),
-      branchPolicy: [{ name: 'develop', id: 9 }],
+      branchPolicy: [{ name: 'staging', id: 9 }],
     }));
     const result = spawnNode(CHECK, [
       '--fixture', fixture, '--workflow-path', noEnvWorkflow,
