@@ -10,5 +10,6 @@ module.exports = {
         node: '8.2',
       },
     }],
+    '@babel/preset-typescript',
   ],
 };
