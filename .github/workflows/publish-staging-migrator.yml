@@ -115,7 +115,7 @@ jobs:
           exit 1
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # map.geojson is a Git LFS object and migration 20240523021218 reads
           # it at runtime; without the LFS smudge the image would carry the
@@ -158,7 +158,7 @@ jobs:
 
       - name: Configure AWS credentials (publish-only role)
         if: github.event_name == 'workflow_dispatch'
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           # streetlives-infra's identity stack creates this role; its trust
           # pins the repo's immutable-ID subject plus
