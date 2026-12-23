@@ -85,7 +85,7 @@ DATABASE_HOST=localhost DATABASE_USER=myuser DATABASE_PASSWORD=mypassword npm ru
 ## Publishing staging artifacts (publish only)
 
 The staging account (`804253134887`) receives Lambda packages through a **publish-only** workflow:
-`Publish staging artifact` ([.github/workflows/publish-staging-artifact.yml](.github/workflows/publish-staging-artifact.yml)),
+`Publish staging-new artifact` ([.github/workflows/publish-staging-artifact.yml](.github/workflows/publish-staging-artifact.yml)),
 manually dispatched from `staging-new`.
 
 What it does:

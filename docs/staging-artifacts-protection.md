@@ -146,7 +146,7 @@ the network deliberately, warning instead.
 
 ## The pre-publish guard in CI
 
-`Publish staging artifact` (`.github/workflows/publish-staging-artifact.yml`) runs
+`Publish staging-new artifact` (`.github/workflows/publish-staging-artifact.yml`) runs
 `scripts/check-staging-artifacts-env.mjs` **before building anything**, in the job that
 declares the environment. Two properties matter and are deliberate:
 

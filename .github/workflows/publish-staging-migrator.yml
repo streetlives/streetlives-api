@@ -48,7 +48,7 @@
 #     statements). Until that merges and the STAGING_MIGRATOR environment
 #     exists, this workflow fails at credential time - fail closed.
 
-name: Publish staging migrator image
+name: Publish staging-new migrator image
 
 on:
   workflow_dispatch:

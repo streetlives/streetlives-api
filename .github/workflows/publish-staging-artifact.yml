@@ -1,4 +1,4 @@
-name: Publish staging artifact (publish only)
+name: Publish staging-new artifact (publish only)
 
 on:
   workflow_dispatch:
