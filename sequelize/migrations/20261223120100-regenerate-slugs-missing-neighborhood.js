@@ -4,7 +4,8 @@
 // A location is regenerated when the view now gives it a neighborhood and either:
 //   - its slug was set on or after 2025-02-12, the first day the view's gap shows in production
 //     slugs, and doesn't contain that neighborhood; or
-//   - its slug contains one of the misspelled neighborhood names corrected in the migration before.
+//   - it is in a neighborhood whose name the migration before corrected, and its slug is the
+//     organization name followed by the misspelled name (with or without an address after it).
 // Slugs set earlier that lack the neighborhood predate the gap and are left alone.
 //
 // Each slug comes from get_slug(), so the rules are the ones every slug already follows: the
@@ -24,7 +25,13 @@
 
 const GAP_STARTED = '2025-02-12';
 
-const MISSPELLINGS = ['Mrrisania', 'Scarrett City', 'Tomkinsville', 'Waterleigh'];
+// [misspelled, corrected], as in 20261223120000-optional-geocoded-metadata-lookups.
+const MISSPELLINGS = [
+  ['Mrrisania', 'Morrisania'],
+  ['Scarrett City', 'Starrett City'],
+  ['Tomkinsville', 'Tompkinsville'],
+  ['Waterleigh', 'Westerleigh'],
+];
 
 const SELECT_CANDIDATES = `
   WITH current AS (
@@ -49,8 +56,12 @@ const SELECT_CANDIDATES = `
       (GREATEST(c.created_at, c.last_redirect_at) >= :gapStarted
         AND position(translate_slug_characters(c.neighborhood) IN c.slug) = 0)
       OR EXISTS (
-        SELECT 1 FROM unnest(ARRAY[:misspellings]::varchar[]) AS misspelled(name)
-        WHERE position(translate_slug_characters(misspelled.name) IN c.slug) > 0
+        SELECT 1 FROM unnest(ARRAY[:misspelled]::varchar[], ARRAY[:corrected]::varchar[])
+          AS spelling(misspelled, corrected),
+          translate_slug_characters(c.organization_name || ' ' || spelling.misspelled)
+          AS old_prefix(slug)
+        WHERE c.neighborhood = spelling.corrected
+          AND (c.slug = old_prefix.slug OR c.slug LIKE old_prefix.slug || '-%')
       )
     )`;
 
@@ -98,7 +109,11 @@ export default {
     await run("SET LOCAL statement_timeout = '15min'");
     await run(`CREATE TEMP TABLE slug_regeneration_candidates ON COMMIT DROP AS
       ${SELECT_CANDIDATES}`, {
-      replacements: { gapStarted: GAP_STARTED, misspellings: MISSPELLINGS },
+      replacements: {
+        gapStarted: GAP_STARTED,
+        misspelled: MISSPELLINGS.map(([misspelled]) => misspelled),
+        corrected: MISSPELLINGS.map(([, corrected]) => corrected),
+      },
     });
     await run(REGENERATE);
     const [{ changed }] = await run(

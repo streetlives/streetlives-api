@@ -144,9 +144,9 @@ describe('slug neighborhood migrations on Postgres', () => {
 
     const org = name => models.Organization.create({ name });
     const [safeHorizon, xavier, femgyn, jewishBoard, hospitality, faith, acacia, older,
-      nowhere] = await Promise.all(['Safe Horizon', 'Xavier Mission', 'FemGyn', 'Jewish Board',
-      'Project Hospitality', 'Faith Church', 'Acacia Network', 'Older Org', 'Nowhere Org']
-      .map(org));
+      nowhere, tomkinsville] = await Promise.all(['Safe Horizon', 'Xavier Mission', 'FemGyn',
+      'Jewish Board', 'Project Hospitality', 'Faith Church', 'Acacia Network', 'Older Org',
+      'Nowhere Org', 'Tomkinsville Pantry'].map(org));
 
     // Two locations of one organization in one neighborhood: the older gets the shorter slug.
     await createLocation('safeHorizon', {
@@ -195,6 +195,13 @@ describe('slug neighborhood migrations on Postgres', () => {
       organization: acacia,
       at: MORRISANIA,
       slug: 'acacia-network-mrrisania',
+      createdAt: '2024-01-01',
+    });
+    // A misspelled name in the organization's own name, not its neighborhood: left alone.
+    await createLocation('tomkinsville', {
+      organization: tomkinsville,
+      at: HARLEM,
+      slug: 'tomkinsville-pantry',
       createdAt: '2024-01-01',
     });
     // No neighborhood to add.
@@ -294,6 +301,7 @@ describe('slug neighborhood migrations on Postgres', () => {
     expect(await slugOf(locations.jewishBoard)).toBe('jewish-board-chelsea');
     expect(await slugOf(locations.faith)).toBe('faith-church-harlem');
     expect(await slugOf(locations.nowhere)).toBe('nowhere-org');
+    expect(await slugOf(locations.tomkinsville)).toBe('tomkinsville-pantry');
   });
 
   it('does not touch last_validated_at', async () => {
