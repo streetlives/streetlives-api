@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Writes a schema-only snapshot of the database named by DATABASE_* into sequelize/schema/.
 #
-# The Claude PR reviewer (.github/workflows/claude-pr-review.yml) reads these files from the
+# The Codex PR reviewer (.github/workflows/codex-auto-approve.yml) reads these files from the
 # develop branch head whenever a PR touches sequelize/, so it can see the triggers and functions
 # a migration will fire. The schema cannot be rebuilt from sequelize/migrations alone (the base
 # schema predates the first migration), so it has to come from a real database.

@@ -1,7 +1,7 @@
 # Database schema snapshot
 
-Schema-only snapshot of the **Stage** database (develop's schema), read by the Claude PR reviewer
-(`.github/workflows/claude-pr-review.yml`) whenever a PR changes anything under `sequelize/`.
+Schema-only snapshot of the **Stage** database (develop's schema), read by the Codex PR reviewer
+(`.github/workflows/codex-auto-approve.yml`) whenever a PR changes anything under `sequelize/`.
 
 It exists because much of this database's behavior lives in triggers and PL/pgSQL functions
 (`last_validated_at`, slugs and slug redirects, search vectors) that no single migration shows. A

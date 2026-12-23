@@ -55,6 +55,19 @@ jobs:
           git show origin/develop:.github/codex/allowlists/auto-approve.json \
             > .codex-protected/auto-approve.json
 
+          # Migration review context (see sequelize/schema/README.md). Optional: until the
+          # migration prompt and snapshot are on develop, PRs are reviewed without them.
+          mkdir -p .codex-protected/schema
+          if ! git show origin/develop:.github/codex/prompts/migration-review.md \
+            > .codex-protected/migration-review.md 2>/dev/null; then
+            rm -f .codex-protected/migration-review.md
+            echo "::notice::.github/codex/prompts/migration-review.md is not on develop yet."
+          fi
+          for f in schema.sql triggers.tsv applied-migrations.txt snapshot-info.txt; do
+            git show "origin/develop:sequelize/schema/$f" > ".codex-protected/schema/$f" 2>/dev/null \
+              || rm -f ".codex-protected/schema/$f"
+          done
+
       - name: Load allowlist from protected base commit
         id: allow
         env:
@@ -202,12 +215,52 @@ jobs:
             .codex-run/linked-issue-response.json \
             .codex-run/linked-issue-comments-response.json
 
+          # Migration context, for PRs that change anything under sequelize/ (deletions too).
+          # Paths are the last column of --name-status (renames have two).
+          awk -F'\t' '$1 !~ /^D/ && $NF ~ /^sequelize\// { print $NF }' \
+            .codex-run/changed-files.txt > .codex-run/changed-sequelize-files.txt
+          HAS_MIGRATIONS=false
+          if awk -F'\t' '{ for (i = 2; i <= NF; i++) if ($i ~ /^sequelize\//) found = 1 }
+              END { exit !found }' .codex-run/changed-files.txt \
+            && test -f .codex-protected/migration-review.md; then
+            HAS_MIGRATIONS=true
+            mkdir -p .codex-run/schema
+            cp -R .codex-protected/schema/. .codex-run/schema/
+            cp .codex-protected/migration-review.md .codex-run/migration-review.md
+
+            # Migrations merged to develop that the snapshot does not include yet.
+            : > .codex-run/schema-pending-migrations.txt
+            if test -s .codex-run/schema/applied-migrations.txt; then
+              comm -23 \
+                <(git ls-tree --name-only origin/develop sequelize/migrations/ \
+                  | sed 's|.*/||' | { grep '\.js$' || true; } | sort) \
+                <(sort .codex-run/schema/applied-migrations.txt) \
+                > .codex-run/schema-pending-migrations.txt
+            fi
+
+            # Tables with triggers that each changed migration or seeder names directly.
+            : > .codex-run/migration-trigger-hits.txt
+            if test -s .codex-run/schema/triggers.tsv; then
+              tail -n +2 .codex-run/schema/triggers.tsv | cut -f1 | sort -u \
+                > .codex-run/trigger-tables.txt
+              while IFS= read -r path; do
+                case "$path" in sequelize/migrations/*|sequelize/seeders/*) ;; *) continue ;; esac
+                hits="$(git show "$HEAD_SHA:$path" | grep -owiFf .codex-run/trigger-tables.txt \
+                  | tr '[:upper:]' '[:lower:]' | sort -u | paste -sd, - || true)"
+                echo "$path: ${hits:-no trigger tables named directly}" \
+                  >> .codex-run/migration-trigger-hits.txt
+              done < .codex-run/changed-sequelize-files.txt
+              rm -f .codex-run/trigger-tables.txt
+            fi
+          fi
+
           cat > .codex-run/context.md <<EOF
           Repo: $GITHUB_REPOSITORY
           PR: #$PR_NUMBER
           Base: $PR_BASE_REF @ $BASE_SHA
           Head: $PR_HEAD_REF @ $HEAD_SHA
           Diff range: $DIFF_RANGE
+          Changes sequelize/: $HAS_MIGRATIONS
 
           Generated files:
           - .codex-run/pr.json
@@ -233,6 +286,10 @@ jobs:
             echo ""
             echo "## Workflow-generated context"
             cat .codex-run/context.md
+            if [ "$HAS_MIGRATIONS" = true ]; then
+              echo ""
+              echo "This PR changes sequelize/. Read .codex-run/migration-review.md now and follow it."
+            fi
             echo ""
             echo "Use the local repository and generated files to gather only the context needed for the review."
           } > .codex-run/prompt.md

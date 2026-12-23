@@ -153,14 +153,13 @@ the PATH and records what the script actually called.
 
 ### Automated PR review
 
-`.github/workflows/claude-pr-review.yml` runs Claude Code as a read-only, multi-turn reviewer on
-every non-draft, same-repo PR (alongside the older `codex-auto-approve.yml` until one replaces the
-other). Its prompts live in `.github/claude/prompts/` and are always taken from **develop's** head,
-so a PR's edits to them take effect only after merge. PRs touching `sequelize/` also get
-`migration-review.md` plus the schema snapshot in `sequelize/schema/`, so the reviewer can trace
-which triggers a migration fires. **Refresh the snapshot from Stage after a migration merges**
-(`npm run db:schema-snapshot`, see `sequelize/schema/README.md`). `vars.CLAUDE_REVIEW_MODE`
-switches it between advisory comments (`comment`, default) and approve/request-changes (`gate`).
+`.github/workflows/codex-auto-approve.yml` runs Codex as a read-only reviewer on every non-draft,
+same-repo PR, and approves or requests changes. Its prompts live in `.github/codex/prompts/` and are
+always taken from **develop's** head, so a PR's edits to them take effect only after merge. PRs
+touching `sequelize/` also get `migration-review.md` plus the schema snapshot in `sequelize/schema/`
+(also from develop), so the reviewer can trace which triggers a migration fires. **Refresh the
+snapshot from Stage after a migration merges** (`npm run db:schema-snapshot`, see
+`sequelize/schema/README.md`).
 
 ### Security checks
 

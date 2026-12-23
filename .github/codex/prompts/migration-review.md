@@ -8,18 +8,18 @@ nobody had validated. Neither migration mentioned `locations`.
 
 ### Schema context
 
-- `.claude-run/schema/schema.sql`: schema-only dump of the Stage database (develop's schema).
-- `.claude-run/schema/triggers.tsv`: every user trigger, as table, trigger, function, definition.
-- `.claude-run/schema/snapshot-info.txt`: when the snapshot was taken.
-- `.claude-run/schema-pending-migrations.txt`: migrations merged to develop that the snapshot does
+- `.codex-run/schema/schema.sql`: schema-only dump of the Stage database (develop's schema).
+- `.codex-run/schema/triggers.tsv`: every user trigger, as table, trigger, function, definition.
+- `.codex-run/schema/snapshot-info.txt`: when the snapshot was taken.
+- `.codex-run/schema-pending-migrations.txt`: migrations merged to develop that the snapshot does
   not include yet. Read them and apply them mentally on top of the snapshot.
-- `.claude-run/migration-trigger-hits.txt`: a mechanical pre-scan listing tables that have triggers
+- `.codex-run/migration-trigger-hits.txt`: a mechanical pre-scan listing tables that have triggers
   and are named in the changed migration files. It is a starting point, not a complete list: it
   misses tables reached through models, string-built SQL, and trigger cascades.
 
-These files come from develop, not from the PR. If `.claude-run/schema/` is empty, there is no
+These files come from develop, not from the PR. If `.codex-run/schema/` is empty, there is no
 snapshot yet: reconstruct the relevant triggers from `sequelize/migrations/` (search them for
-`CREATE TRIGGER` and `create or replace function`), and say in `migration_impact` that you had to.
+`CREATE TRIGGER` and `create or replace function`), and say in `summary` that you had to.
 
 ### Required procedure
 
@@ -75,7 +75,8 @@ REQUEST_CHANGES when:
 
 ### Output
 
-Write `migration_impact` as one section per migration file, covering: tables written, triggers
-fired (with the cascade), side effects on derived data, mitigation present or missing, operational
-checks, and test coverage. Name the snapshot date you relied on, and any pending migrations you had
-to account for.
+The output schema is unchanged: put the analysis in `summary` and every blocking finding in
+`blocking_issues`. In `summary`, add a "Migration impact" part with one short section per migration
+file, covering: tables written, triggers fired (with the cascade), side effects on derived data,
+mitigation present or missing, operational checks, and test coverage. Name the snapshot date you
+relied on, and any pending migrations you had to account for.
