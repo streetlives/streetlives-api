@@ -151,6 +151,17 @@ runs the shell steps that matter — the security-group open/revoke cycle, the v
 the smoke check — under `test/support/shell-step.js`, which puts stub `aws` and `curl` binaries on
 the PATH and records what the script actually called.
 
+### Automated PR review
+
+`.github/workflows/claude-pr-review.yml` runs Claude Code as a read-only, multi-turn reviewer on
+every non-draft, same-repo PR (alongside the older `codex-auto-approve.yml` until one replaces the
+other). Its prompts live in `.github/claude/prompts/` and are always taken from **develop's** head,
+so a PR's edits to them take effect only after merge. PRs touching `sequelize/` also get
+`migration-review.md` plus the schema snapshot in `sequelize/schema/`, so the reviewer can trace
+which triggers a migration fires. **Refresh the snapshot from Stage after a migration merges**
+(`npm run db:schema-snapshot`, see `sequelize/schema/README.md`). `vars.CLAUDE_REVIEW_MODE`
+switches it between advisory comments (`comment`, default) and approve/request-changes (`gate`).
+
 ### Security checks
 
 Run on PRs, on pushes to `develop`/`master` (CodeQL), and every Monday.
