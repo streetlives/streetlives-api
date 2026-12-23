@@ -30,6 +30,11 @@ SNAPSHOT_SOURCE=stage DATABASE_HOST=... DATABASE_NAME=... DATABASE_USER=... DATA
   npm run db:schema-snapshot
 ```
 
+A refresh is all-or-nothing: the script writes to a temporary directory, checks the result (tables
+present; no owner, grant or privilege statements; a trigger header; at least one applied migration;
+a server version; no copy of the password), and replaces the four files only if everything passed.
+On any failure the committed snapshot is left as it was.
+
 Point it at Stage, not at a local database restored from an older dump. The reviewer compares
 `applied-migrations.txt` against `sequelize/migrations/` on develop, and tells the model which merged
 migrations the snapshot is missing. A stale snapshot is still useful, but the model is told to apply
