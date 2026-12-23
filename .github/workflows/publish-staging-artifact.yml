@@ -109,8 +109,16 @@ jobs:
           test -f prod-stage/lambda.js
           test -f prod-stage/certs/rds-us-east-1-bundle.pem
           test -d prod-stage/node_modules/aws-serverless-express
-          if unzip -l dist.zip | grep -Eiq '\.env($|\.)|credentials|\.pem\.key'; then
-            echo "::error::Package contains a forbidden file (env/credentials/key)." >&2
+          # Examine archive entry names only. A broad `credentials` substring
+          # would reject legitimate production dependencies such as AWS SDK
+          # source files (e.g. GetRoleCredentialsCommand.js) even though they
+          # hold no credentials. Reject actual dotenv files, conventional
+          # credential-file paths, and private-key filenames instead. A bare
+          # extensionless `credentials` file is only forbidden at the package
+          # root or inside a `.aws` directory, where a stray secret would
+          # realistically land; node_modules may ship same-named fixtures.
+          if unzip -Z1 dist.zip | grep -Eiq '(^|/)(\.env(\..*)?|credentials\.(json|ya?ml|ini)|[^/]+\.pem\.key)$|(^|/)\.aws/credentials$|^credentials$'; then
+            echo "::error::Package contains a forbidden env/credential/private-key file." >&2
             exit 1
           fi
           # Lambda's limit is 250 MB unzipped; fail before uploading if the

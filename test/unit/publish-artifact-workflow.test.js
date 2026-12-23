@@ -53,6 +53,54 @@ describe('the staging artifact publish workflow', () => {
     expect(credentialsIndex).toBeGreaterThan(buildIndex);
   });
 
+  it('rejects secret-file paths, not SDK filenames containing Credentials', () => {
+    const build = stepNamed('Build and validate the package');
+    // `unzip -Z1` emits names only; the anchored path rule keeps secret files
+    // out of the ZIP while allowing code such as AWS SDK's
+    // GetRoleCredentialsCommand.js / credentials.d.ts.
+    expect(build.run).toContain('unzip -Z1 dist.zip');
+
+    // Extract the workflow's own pattern between grep -Eiq and the semicolon
+    // so the test executes the real rule, not a restatement of it.
+    const grepMatch = build.run.match(/grep -Eiq '([^']+)';/);
+    expect(grepMatch).not.toBeNull();
+    const pattern = new RegExp(grepMatch[1], 'i');
+
+    // Production dependencies legitimately ship these names; a broad
+    // `credentials` substring rule rejected the whole package (run 51458167692).
+    const sdkFiles = [
+      'node_modules/@aws-sdk/client-sso/dist-cjs/commands/GetRoleCredentialsCommand.js',
+      'node_modules/@aws-sdk/types/dist-types/credentials.d.ts',
+      'node_modules/@aws-sdk/credential-provider-ini/dist-cjs/index.js',
+      'node_modules/some-pkg/credentials.md',
+      'node_modules/some-pkg/credentials.js',
+      'node_modules/.bin/credentials-tool',
+    ];
+    sdkFiles.forEach((name) => {
+      expect(pattern.test(name)).toBe(false);
+    });
+
+    // The rule must still reject every real dotenv, credential-file and
+    // private-key path it always rejected, wherever it sits in the package.
+    const forbidden = [
+      '.env', '.env.production', '.env.example', '.ENV',
+      'dist/.env', 'node_modules/foo/.env',
+      'credentials.json', 'credentials.yaml', 'credentials.yml', 'credentials.ini',
+      'node_modules/foo/credentials.yaml', 'config/credentials.yml',
+      '.aws/credentials', 'node_modules/foo/.aws/credentials',
+      'server.pem.key', 'keys/my.pem.key',
+      'credentials',
+    ];
+    forbidden.forEach((name) => {
+      expect(pattern.test(name)).toBe(true);
+    });
+
+    // The runtime surface itself must never trip the rule.
+    expect(pattern.test('lambda.js')).toBe(false);
+    expect(pattern.test('certs/rds-us-east-1-bundle.pem')).toBe(false);
+    expect(build.run).not.toMatch(/grep -Eiq '\\?\.env\(\$\|\\\.\)\|credentials\|\\?\.pem\\.key/);
+  });
+
   it('never deploys, invokes, migrates, or deletes anything', () => {
     const forbidden = 'update-function-code|lambda invoke|create-function|'
       + 'put-function-configuration|db:migrate|s3api delete-object|DeleteObject|s3 rm';
