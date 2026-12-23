@@ -1,0 +1,4 @@
+source: stage
+taken_at: 2026-12-23T12:04:51Z
+server_version: 16.13
+latest_applied_migration: 20261216120000-restore-last-validated-after-holiday-migrations.js
