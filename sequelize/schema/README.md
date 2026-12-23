@@ -17,6 +17,9 @@ the base schema predates the first migration, so it has to be dumped from a real
 | `applied-migrations.txt` | `SequelizeMeta` rows: which migrations the snapshot includes |
 | `snapshot-info.txt` | source label, date, server version, latest applied migration |
 
+The first three files are deterministic: refreshing an unchanged schema leaves them unchanged.
+`snapshot-info.txt` records when the snapshot was taken, so it changes on every refresh.
+
 ## Refreshing
 
 After a migration reaches Stage (that is, after its PR merges to `develop` and the deploy workflow

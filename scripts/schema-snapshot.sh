@@ -10,7 +10,9 @@
 #   SNAPSHOT_SOURCE=stage DATABASE_HOST=... DATABASE_NAME=... DATABASE_USER=... \
 #     DATABASE_PASSWORD=... npm run db:schema-snapshot
 #
-# Output (all deterministic, so a refresh shows a reviewable diff):
+# Output. The first three are deterministic, so a refresh of an unchanged schema leaves them
+# unchanged and a real change shows as a reviewable diff. snapshot-info.txt records when the
+# snapshot was taken, so it changes on every refresh by design: the reviewer uses that date.
 #   schema.sql             pg_dump --schema-only of the public schema
 #   triggers.tsv           one row per user trigger: table, trigger, function, full definition
 #   applied-migrations.txt  rows of "SequelizeMeta", i.e. which migrations the snapshot includes
