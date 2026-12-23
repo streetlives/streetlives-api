@@ -86,11 +86,11 @@ DATABASE_HOST=localhost DATABASE_USER=myuser DATABASE_PASSWORD=mypassword npm ru
 
 The staging account (`804253134887`) receives Lambda packages through a **publish-only** workflow:
 `Publish staging artifact` ([.github/workflows/publish-staging-artifact.yml](.github/workflows/publish-staging-artifact.yml)),
-manually dispatched from `staging`.
+manually dispatched from `staging-new`.
 
 What it does:
 
-1. Verifies the dispatch is from the tip of `staging` (a stale commit is never published).
+1. Verifies the dispatch is from the tip of `staging-new` (a stale commit is never published).
 2. Builds the package **before any AWS credentials exist** — babel `build`, a fresh `npm ci --omit=dev`
    production tree, zipped with the handler at the root and the RDS trust bundle under `certs/`.
 3. Validates the zip layout (no `.env`, no credentials, under Lambda's 250 MB unzipped limit) and
@@ -112,7 +112,7 @@ code to that exact `s3://bucket/key` + `VersionId`. Rolling back is the same flo
 object version — artifacts are never deleted, so any published version remains releaseable.
 
 Setup order (one-time): deploy the infra artifact stack + publisher role (streetlives-infra PR),
-then create the `STAGING_ARTIFACTS` GitHub environment restricted to `staging` with required
+then create the `STAGING_ARTIFACTS` GitHub environment restricted to `staging-new` with required
 reviewers, then dispatch the workflow.
 
 The publisher role trusts this repository's **immutable OIDC subject** —

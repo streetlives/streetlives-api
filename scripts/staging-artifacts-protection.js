@@ -17,14 +17,14 @@
 //   DELETE /repos/{o}/{r}/environments/{name}/deployment-branch-policy/{p}
 //
 // The configure flow manages exactly three things: the environment's
-// existence, its required reviewers, and a staging-only deployment branch
+// existence, its required reviewers, and a staging-new-only deployment branch
 // policy. Unmanaged settings it finds (a wait timer, tag protection
 // patterns) are echoed back verbatim, so an update never removes a setting
 // it does not manage; and nothing that would configure an admin or
 // self-approval bypass is ever sent.
 
 const ENVIRONMENT_NAME = 'STAGING_ARTIFACTS';
-const BRANCH_POLICY_NAME = 'staging';
+const BRANCH_POLICY_NAME = 'staging-new';
 const DEFAULT_REPO = 'streetlives/streetlives-api';
 const DEFAULT_WORKFLOW_PATH = '.github/workflows/publish-staging-artifact.yml';
 const REVIEWER_LOGIN_PATTERN = /^[a-zA-Z0-9-]{1,39}$/;
@@ -133,7 +133,7 @@ const readCalls = ({ repo, envName, logins }) => [
  * The mutating calls, derived from the state the read phase found. With no
  * `current` (a dry run) the reviewer ids are placeholders and the branch
  * policy steps show as conditionals; with a real `current` they are the
- * exact calls that converge the environment on staging-only.
+ * exact calls that converge the environment on staging-new-only.
  */
 const writeCalls = ({
   repo, envName, logins, current,
@@ -163,7 +163,7 @@ const writeCalls = ({
     ? current.branchPolicyNames : null;
   if (!existing || existing.indexOf(BRANCH_POLICY_NAME) === -1) {
     calls.push({
-      purpose: 'Add the staging branch policy (apply mode runs this only when the'
+      purpose: 'Add the staging-new branch policy (apply mode runs this only when the'
         + ' listed policies do not already include it).',
       call: {
         method: 'POST',
@@ -175,7 +175,7 @@ const writeCalls = ({
   if (existing) {
     existing.filter(name => name !== BRANCH_POLICY_NAME).forEach((pattern) => {
       calls.push({
-        purpose: `Remove the extra branch policy "${pattern}" so the policy is staging-only.`,
+        purpose: `Remove the extra branch policy "${pattern}" so the policy is staging-new-only.`,
         call: {
           method: 'DELETE',
           path: paths.branchPolicyDelete(repo, envName, pattern),
@@ -185,7 +185,7 @@ const writeCalls = ({
     });
   } else {
     calls.push({
-      purpose: 'Remove every listed branch policy other than staging, once per'
+      purpose: 'Remove every listed branch policy other than staging-new, once per'
         + ' policy the list above finds.',
       call: {
         method: 'DELETE',
@@ -293,9 +293,9 @@ const reviewerFindings = (envJson, requiredReviewers, envName) => {
 };
 
 // A custom policy listing no names means "all branches", and a name of "*"
-// is "all branches" written out; both make the staging-only restriction a
-// no-op, so both are violations. So is "follow protected branches", which
-// is a different policy than exactly-staging.
+// is "all branches" written out; both make the staging-new-only restriction
+// a no-op, so both are violations. So is "follow protected branches", which
+// is a different policy than exactly-staging-new.
 const branchPolicyFindings = (envJson, branchPolicy, envName) => {
   const flags = envJson.deployment_branch_policy;
   if (!flags || typeof flags !== 'object') {
@@ -308,7 +308,7 @@ const branchPolicyFindings = (envJson, branchPolicy, envName) => {
     return [{
       level: 'violation',
       message: `Deployment branch policy on ${envName} follows all protected branches,`
-        + ' not exactly staging.',
+        + ' not exactly staging-new.',
     }];
   }
   if (flags.custom_branch_policies !== true) {
@@ -330,7 +330,7 @@ const branchPolicyFindings = (envJson, branchPolicy, envName) => {
   if (names.length === 1 && names[0] === BRANCH_POLICY_NAME) {
     return [{
       level: 'ok',
-      message: `Deployment branch policy on ${envName} is exactly staging.`,
+      message: `Deployment branch policy on ${envName} is exactly staging-new.`,
     }];
   }
   return [{
@@ -597,7 +597,7 @@ const applyConfiguration = (options, deps) => {
     branchPolicyNames = [];
   } else if (policyResult.error) {
     say(`::warning::Could not read the existing branch policies (${policyResult.error});`
-      + ' the staging policy will still be added.');
+      + ' the staging-new policy will still be added.');
   }
 
   const writes = writeCalls({
@@ -659,9 +659,9 @@ const verificationChecklist = ({ repo, envName, reviewers }) => [
   `       gh api -X GET ${paths.environment(repo, envName)}`,
   '     Expect the required_reviewers rule to list each reviewer (or check',
   '     Settings > Environments > STAGING_ARTIFACTS > Required reviewers).',
-  '  3. The deployment branch policy is exactly staging:',
+  '  3. The deployment branch policy is exactly staging-new:',
   `       gh api -X GET "${paths.branchPolicyList(repo, envName)}?per_page=100"`,
-  '     Expect the single entry { "name": "staging", "id": <number> }.',
+  '     Expect the single entry { "name": "staging-new", "id": <number> }.',
   '     A ["*"] policy or an absent policy means every branch can deploy.',
   '  4. No tag protection patterns:',
   `       gh api -X GET ${paths.environment(repo, envName)}`,
@@ -671,7 +671,7 @@ const verificationChecklist = ({ repo, envName, reviewers }) => [
   '  6. The read-only compliance checker agrees:',
   '       node scripts/check-staging-artifacts-env.mjs \\',
   `         --repo ${repo} --reviewers ${reviewers.join(',')}`,
-  '  7. Dispatch the publish workflow once from staging: it must pause for a',
+  '  7. Dispatch the publish workflow once from staging-new: it must pause for a',
   `     reviewer on ${envName} and publish only after approval.`,
 ].join('\n');
 

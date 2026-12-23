@@ -22,8 +22,9 @@ permissions:
 
 jobs:
   publish:
-    # The STAGING_ARTIFACTS environment (protected: staging-only branches,
-    # required reviewers) is what makes the publisher role assumable at all.
+    # The STAGING_ARTIFACTS environment (protected: staging-new-only
+    # branches, required reviewers) is what makes the publisher role assumable
+    # at all.
     # Its AWS role can only put objects under streetlives-api/* in the
     # artifact bucket - it cannot deploy, invoke, or delete anything.
     runs-on: ubuntu-latest
@@ -37,25 +38,26 @@ jobs:
       TARGET_ACCOUNT: '804253134887'
 
     steps:
-      - name: Check the dispatch is from staging
-        if: github.ref != 'refs/heads/staging'
+      - name: Check the dispatch is from staging-new
+        if: github.ref != 'refs/heads/staging-new'
         run: |
-          echo "::error::Publishing is only allowed from staging (ref: ${GITHUB_REF})." >&2
+          echo "::error::Publishing is only allowed from staging-new (ref: ${GITHUB_REF})." >&2
           exit 1
 
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # The tip check below compares the dispatched SHA against staging's
-          # remote tip, so a shallow clone suffices for the build.
+          # The tip check below compares the dispatched SHA against
+          # staging-new's remote tip, so a shallow clone suffices for the
+          # build.
           fetch-depth: 1
 
-      - name: Check the dispatch is for the tip of staging
+      - name: Check the dispatch is for the tip of staging-new
         run: |
           set -euo pipefail
-          tip="$(git ls-remote origin refs/heads/staging | awk '{print $1}')"
+          tip="$(git ls-remote origin refs/heads/staging-new | awk '{print $1}')"
           if [ "$tip" != "${{ github.sha }}" ]; then
-            echo "::error::staging has moved on (tip $tip, dispatched ${{ github.sha }})." >&2
+            echo "::error::staging-new has moved on (tip $tip, dispatched ${{ github.sha }})." >&2
             exit 1
           fi
 

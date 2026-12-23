@@ -109,7 +109,7 @@ Notes:
 
 `.github/workflows/publish-staging-migrator.yml` is **publish-only**:
 
-- `workflow_dispatch` (from `staging`, protected by the `STAGING_MIGRATOR`
+- `workflow_dispatch` (from `staging-new`, protected by the `STAGING_MIGRATOR`
   GitHub environment) builds the image, pushes it to ECR tagged with the
   git SHA (the repository's tags are immutable, so no `latest` tag is
   written), captures the registry's manifest digest, and writes a
@@ -149,9 +149,9 @@ Until it merges, the publish workflow fails at credential time — by design.
    role `streetlives-api-github-migrator-publisher`, the
    `staging-streetlives-migration` stack, and the GitHub environment
    `STAGING_MIGRATOR` with required reviewers).
-2. **Create the GitHub environment** `STAGING_MIGRATOR` (staging-only branch
-   policy, required reviewers).
-3. **Publish the image:** dispatch the workflow from `staging`, typing the
+2. **Create the GitHub environment** `STAGING_MIGRATOR` (staging-new-only
+   branch policy, required reviewers).
+3. **Publish the image:** dispatch the workflow from `staging-new`, typing the
    target account id (`804253134887`) into `confirm-account`. The run
    summarizes the digest and the provenance S3 key.
 4. **Pin the digest:** redeploy the infra migration stack with the digest as

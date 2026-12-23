@@ -36,14 +36,14 @@ describe('the staging artifact publish workflow', () => {
     expect(job.environment).toBe('STAGING_ARTIFACTS');
   });
 
-  it('checks out before comparing the dispatched sha with staging', () => {
+  it('checks out before comparing the dispatched sha with staging-new', () => {
     const checkoutIndex = stepIndex('Checkout');
-    const tipCheckIndex = stepIndex('Check the dispatch is for the tip of staging');
+    const tipCheckIndex = stepIndex('Check the dispatch is for the tip of staging-new');
     // The ref check needs no repository; the tip check needs the checkout's
     // configured origin.
     expect(checkoutIndex).toBeGreaterThan(-1);
     expect(tipCheckIndex).toBeGreaterThan(checkoutIndex);
-    expect(stepNamed('Check the dispatch is from staging')).toBeDefined();
+    expect(stepNamed('Check the dispatch is from staging-new')).toBeDefined();
   });
 
   it('builds and validates before any AWS credentials exist', () => {
@@ -80,9 +80,9 @@ describe('the staging artifact publish workflow', () => {
     expect(verify.run).toContain('exit 1');
   });
 
-  it('refuses to run for a non-staging ref', () => {
-    const guard = stepNamed('Check the dispatch is from staging');
-    expect(guard.if).toBe("github.ref != 'refs/heads/staging'");
+  it('refuses to run for a non-staging-new ref', () => {
+    const guard = stepNamed('Check the dispatch is from staging-new');
+    expect(guard.if).toBe("github.ref != 'refs/heads/staging-new'");
   });
 
   it('targets only the staging account and its artifact bucket', () => {
