@@ -13,6 +13,11 @@
 // (streetlives/streetlives-api#258), before the follow-up migration puts them into slugs. The
 // dataset is downloaded by 20240523021218-initialize-neighborhood-geometries, so correcting the
 // rows here covers fresh databases as well as existing ones.
+//
+// The dataset can also hold the correct spelling as a separate polygon: Morrisania is split in
+// two there, one half misspelled. Where it does, the misspelled half is merged into the correctly
+// spelled polygon rather than renamed, so the name stays unique (Stage has a unique constraint on
+// it) and the column keeps one polygon per row.
 
 const SPELLINGS = [
   ['Mrrisania', 'Morrisania'],
@@ -68,11 +73,63 @@ const viewSql = optional => `CREATE OR REPLACE VIEW locations_geocoded_metadata 
     ? `LEFT JOIN LATERAL (${select}) ${alias} ON true`
     : `, LATERAL (${select}) ${alias}`)).join('\n  ')}`;
 
-const respell = (queryInterface, transaction) => Promise.all(SPELLINGS.map(([from, to]) =>
-  queryInterface.sequelize.query(
-    'UPDATE nyc_neighborhood_geometries SET neighborhood = :to WHERE neighborhood = :from',
-    { replacements: { from, to }, transaction },
-  )));
+const respell = async (queryInterface, transaction) => {
+  const { sequelize } = queryInterface;
+  const select = (sql, replacements) => sequelize.query(sql, {
+    replacements, transaction, type: sequelize.QueryTypes.SELECT,
+  });
+  const run = (sql, replacements) => sequelize.query(sql, { replacements, transaction });
+
+  // eslint-disable-next-line no-restricted-syntax
+  for (const [from, to] of SPELLINGS) {
+    /* eslint-disable no-await-in-loop */
+    const misspelled = await select(
+      'SELECT ctid::text AS row FROM nyc_neighborhood_geometries WHERE neighborhood = :from',
+      { from },
+    );
+    const correct = await select(
+      'SELECT ctid::text AS row FROM nyc_neighborhood_geometries WHERE neighborhood = :to',
+      { to },
+    );
+    if (correct.length === 0) {
+      await run(
+        'UPDATE nyc_neighborhood_geometries SET neighborhood = :to WHERE neighborhood = :from',
+        { from, to },
+      );
+    } else if (misspelled.length > 0) {
+      if (correct.length > 1) {
+        throw new Error(`${correct.length} polygons are named ${to}: merge ${from} by hand`);
+      }
+      let target = correct[0].row;
+      // eslint-disable-next-line no-restricted-syntax
+      for (const { row } of misspelled) {
+        // Two-argument ST_Union: the aggregate is unusable on production until
+        // postgis_extensions_upgrade() runs.
+        const [{ type }] = await select(`SELECT GeometryType(ST_Union(t.geometry, m.geometry))
+            AS type
+          FROM nyc_neighborhood_geometries t, nyc_neighborhood_geometries m
+          WHERE t.ctid = CAST(:target AS tid) AND m.ctid = CAST(:row AS tid)`, { target, row });
+        if (type !== 'POLYGON') {
+          throw new Error(`Merging ${from} into ${to} gives a ${type}, not one polygon`);
+        }
+        await run(`UPDATE nyc_neighborhood_geometries t
+          SET geometry = ST_Union(t.geometry, m.geometry)
+          FROM nyc_neighborhood_geometries m
+          WHERE t.ctid = CAST(:target AS tid) AND m.ctid = CAST(:row AS tid)`, { target, row });
+        // The update moved the target row to a new ctid; the misspelled one is untouched.
+        await run(
+          'DELETE FROM nyc_neighborhood_geometries WHERE ctid = CAST(:row AS tid)',
+          { row },
+        );
+        [{ row: target }] = await select(
+          'SELECT ctid::text AS row FROM nyc_neighborhood_geometries WHERE neighborhood = :to',
+          { to },
+        );
+      }
+    }
+    /* eslint-enable no-await-in-loop */
+  }
+};
 
 export default {
   viewSql,
