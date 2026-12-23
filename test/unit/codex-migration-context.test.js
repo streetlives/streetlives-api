@@ -115,6 +115,7 @@ const run = (changed, options = {}) => {
   };
   return {
     status: result.status,
+    stdout: result.stdout,
     stderr: result.stderr,
     hasMigrations: (result.stdout.match(/HAS_MIGRATIONS=(\w+)/) || [])[1],
     read,
@@ -167,6 +168,35 @@ describe('codex-auto-approve migration context', () => {
       expect(result.read('schema-pending-migrations.txt')).toBe('');
       expect(result.read('migration-trigger-hits.txt')).toBe('');
       expect(fs.readdirSync(path.join(repo.dir, '.codex-run/schema'))).toEqual([]);
+    });
+  });
+
+  describe('when develop has only part of the snapshot', () => {
+    it.each([
+      ['triggers.tsv only', ['triggers.tsv']],
+      ['everything but triggers.tsv', ALL_SCHEMA_FILES.filter(f => f !== 'triggers.tsv')],
+      ['everything but snapshot-info.txt', ALL_SCHEMA_FILES.filter(f => f !== 'snapshot-info.txt')],
+    ])('withholds all of it (%s)', (label, schema) => {
+      const result = run(['A\tsequelize/migrations/20250103-c.js'], { schema });
+      expect(result.status).toBe(0);
+      expect(result.hasMigrations).toBe('true');
+      expect(result.stdout).toMatch(/::warning::The schema snapshot on develop is missing/);
+      expect(fs.readdirSync(path.join(repo.dir, '.codex-run/schema'))).toEqual([]);
+      expect(result.read('schema-pending-migrations.txt')).toBe('');
+      expect(result.read('migration-trigger-hits.txt')).toBe('');
+      expect(result.read('migration-review.md')).toBe('migration prompt\n');
+    });
+
+    it('withholds a snapshot with an empty file', () => {
+      run(['A\tsequelize/migrations/20250103-c.js'], { applied: '' });
+      expect(fs.readdirSync(path.join(repo.dir, '.codex-run/schema'))).toEqual([]);
+    });
+
+    it('passes a complete snapshot through', () => {
+      const result = run(['A\tsequelize/migrations/20250103-c.js']);
+      expect(result.stdout).not.toMatch(/::warning::/);
+      expect(fs.readdirSync(path.join(repo.dir, '.codex-run/schema')).sort())
+        .toEqual(['applied-migrations.txt', 'schema.sql', 'snapshot-info.txt', 'triggers.tsv']);
     });
   });
 

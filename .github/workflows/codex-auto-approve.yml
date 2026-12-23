@@ -224,8 +224,18 @@ jobs:
               END { exit !found }' .codex-run/changed-files.txt \
             && test -f .codex-protected/migration-review.md; then
             HAS_MIGRATIONS=true
+            # All four snapshot files or none: a partial snapshot would look complete to the
+            # reviewer. The migration prompt says what to do when .codex-run/schema/ is empty.
             mkdir -p .codex-run/schema
-            cp -R .codex-protected/schema/. .codex-run/schema/
+            SNAPSHOT_COMPLETE=true
+            for f in schema.sql triggers.tsv applied-migrations.txt snapshot-info.txt; do
+              test -s ".codex-protected/schema/$f" || SNAPSHOT_COMPLETE=false
+            done
+            if [ "$SNAPSHOT_COMPLETE" = true ]; then
+              cp -R .codex-protected/schema/. .codex-run/schema/
+            else
+              echo "::warning::The schema snapshot on develop is missing or incomplete; reviewing without it."
+            fi
             cp .codex-protected/migration-review.md .codex-run/migration-review.md
 
             # Migrations merged to develop that the snapshot does not include yet.

@@ -17,8 +17,8 @@ nobody had validated. Neither migration mentioned `locations`.
   and are named in the changed migration files. It is a starting point, not a complete list: it
   misses tables reached through models, string-built SQL, and trigger cascades.
 
-These files come from develop, not from the PR. If `.codex-run/schema/` is empty, there is no
-snapshot yet: reconstruct the relevant triggers from `sequelize/migrations/` (search them for
+These files come from develop, not from the PR. If `.codex-run/schema/` is empty, develop has no
+complete snapshot (a partial one is withheld): reconstruct the relevant triggers from `sequelize/migrations/` (search them for
 `CREATE TRIGGER` and `create or replace function`), and say in `summary` that you had to.
 
 ### Required procedure
