@@ -1,0 +1,20 @@
+---
+description: Agent operational boundaries for shared branches, workflows and deployment accounts
+alwaysApply: true
+---
+
+# Agent operational boundaries
+
+- Work only on agent-created `mason/*` feature branches. Never commit, push, merge, reset or delete `master`, `develop`, `main`, `staging` or another person's branch without explicit, action-specific user approval.
+- For this approved rules-only delivery, open an unmerged PR to `develop`. Future new-staging API work targets `staging`; do not assume `develop` is safe. A merge/push to `develop` triggers old-staging deployment; `master` triggers the production release pipeline.
+- Do not edit team-owned workflows or actions, including `.github/workflows/deploy-prod.yml`, `deploy-test-on-develop-merge.yml`, `ci.yml` and `.github/actions/*`, without explicit user approval.
+- Only edit our staging publishers (`publish-staging-artifact.yml`, `publish-staging-migrator.yml`) on an agent-created `mason/*` branch for review. Inspect open PRs first; coordinate with [PR #295](https://github.com/streetlives/streetlives-api/pull/295) if still open.
+- AWS work is scoped to new staging account `804253134887`. Production and old staging (`710263499164`) are off-limits unless explicitly authorized for a specific action. Check STS identity and explicit region/profile before AWS operations; never infer scope from a profile name.
+- Ask before any deployment (including `cdk deploy` in new staging), workflow dispatch/rerun, migration, database mutation, GitHub environment/secret/reviewer change, ruleset change, merge or deployment approval. Never approve a required-reviewer gate yourself.
+- Follow deployment effects across repositories and external hosting too. A documentation-only merge can still trigger a deployment; no self-merge or automatic fallback to old-staging/production credentials.
+- Do not print, fetch for display, commit or place secret values in logs, PRs or chat. Prefer metadata-only checks.
+- Pass these boundaries to every subagent; stop and ask if the destination, account or authority is unclear. These rules guide agents; server-side permissions provide enforcement.
+
+## Rationale
+
+The December 2026 API changes in [PR #274](https://github.com/streetlives/streetlives-api/pull/274) and [PR #292](https://github.com/streetlives/streetlives-api/pull/292) were followed by old-staging 502/504 failures. [PR #294](https://github.com/streetlives/streetlives-api/pull/294) reverted those handler changes while retaining intervening work. Do not reintroduce them or treat passing unit tests as proof of Lambda runtime compatibility.
