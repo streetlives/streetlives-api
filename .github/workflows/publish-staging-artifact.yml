@@ -108,7 +108,7 @@ jobs:
           # TLS helper resolves from dist.
           test -f prod-stage/lambda.js
           test -f prod-stage/certs/rds-us-east-1-bundle.pem
-          test -d prod-stage/node_modules/aws-serverless-express
+          test -d prod-stage/node_modules/@codegenie/serverless-express
           # Examine archive entry names only. A broad `credentials` substring
           # would reject legitimate production dependencies such as AWS SDK
           # source files (e.g. GetRoleCredentialsCommand.js) even though they
