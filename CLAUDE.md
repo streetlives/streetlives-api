@@ -168,7 +168,7 @@ upgrades, which belong in their own PRs.
 
 ## Architecture
 
-**Runtime**: Express app (`src/app.js`) that runs both as a standard HTTP server (`src/index.js`) and as an AWS Lambda handler (`src/lambda.js`) via `aws-serverless-express`. Routes are defined in `src/routes.js`.
+**Runtime**: Express app (`src/app.js`) that runs both as a standard HTTP server (`src/index.js`) and as an AWS Lambda handler (`src/lambda.js`) via `@codegenie/serverless-express` (the maintained fork of `aws-serverless-express`; promise-native completion, which the patched nodejs18 runtime requires). Routes are defined in `src/routes.js`.
 
 **Schema lineage — HSDS**: the core tables are derived from the [Human Services Data
 Specification](https://docs.openreferral.org/en/latest/hsds/) (`organizations`, `services`,
