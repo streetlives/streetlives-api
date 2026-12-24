@@ -3,7 +3,18 @@
 import OpenAI from 'openai';
 import * as nlLimiter from './nl-limiter';
 
-const openai = new OpenAI();
+// Construct the client lazily: routes.js imports this module eagerly (via
+// the locations controller), so a top-level `new OpenAI()` would crash the
+// whole Lambda at import time whenever OPENAI_API_KEY is unset — taking
+// every endpoint down with it, including ones that never call OpenAI.
+// Instantiating on first use keeps the app bootable without a key; the
+// call sites (locations NL search, scheduled comment highlights) already
+// degrade gracefully when the upstream call fails.
+let openai = null;
+const getOpenai = () => {
+  if (!openai) openai = new OpenAI();
+  return openai;
+};
 
 const commentsSchema = {
   type: 'array',
@@ -1935,7 +1946,7 @@ const getCommentsHighlights = async (comments) => {
   const commentLookupMap = Object.fromEntries(commentContents.map(({ id, comment }) => [id, comment]));
   try {
     const tic = new Date();
-    const completion = await openai.chat.completions.create({
+    const completion = await getOpenai().chat.completions.create({
       model: 'gpt-5',
       messages: [
         { role: "system", content: defaultPrompt },
@@ -2240,7 +2251,7 @@ Extract the following fields if present in the query (return null for fields not
 - zipcodes: a 5-digit NYC zip code string if mentioned, otherwise null
 - taxonomyNames: an array of taxonomy names that match the user's query, or null if not applicable. Available top-level taxonomies: Food, Clothing, Personal Care, Shelter, Health, Other service. Available sub-taxonomies: Mental Health, Substance Use Treatment, General Health, Support Groups (under Health); Pets, Education, Employment, Legal Services, Immigration Services, Internship (under Other service); Interview-Ready Clothing, Baby Supplies, Thrift Shop, Coat Drive, Professional Clothing (under Clothing); Food Benefits, Food Delivery / Meals on Wheels, Appliances (under Food); Gym, Baby, Hygiene, Community Services, Activities (under Personal Care); Drop-in Center, Intake, Senior, Transitional Independent Living (TIL), Housing Lottery, Supportive Housing, Residential Recovery, Cooling Center, Referral, Youth, Warming Center, Veterans (under Shelter). Use the most specific matching taxonomy. For example "food" -> ["Food"], "men's shelter" -> ["Shelter"], "mental health support" -> ["Mental Health", "Support Groups"], "drug rehab" -> ["Substance Use Treatment"]`;
 
-    const completion = await openai.chat.completions.create({
+    const completion = await getOpenai().chat.completions.create({
       model: 'gpt-4o-mini',
       messages: [
         { role: 'system', content: systemPrompt },
