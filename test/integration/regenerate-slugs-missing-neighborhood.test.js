@@ -23,6 +23,9 @@ const CRS = { type: 'name', properties: { name: 'EPSG:4326' } };
 const HARLEM = [-73.95, 40.81];
 const CHELSEA = [-74.0, 40.74];
 const MORRISANIA = [-73.9, 40.83];
+// The correctly spelled half of Morrisania, sharing an edge with the misspelled one.
+const MORRISANIA_EAST = [-73.88, 40.83];
+const WATERLEIGH = [-74.13, 40.62];
 const NOWHERE = [-73.5, 40.5];
 
 const square = ([lng, lat], d = 0.01) => ({
@@ -128,11 +131,17 @@ describe('slug neighborhood migrations on Postgres', () => {
 
   beforeAll(async () => {
     await installProductionSlugFunctions();
+    // Stage has this constraint (production doesn't): renaming Mrrisania onto the existing
+    // Morrisania polygon broke the first Stage run.
+    await sequelize.query(`ALTER TABLE nyc_neighborhood_geometries
+      ADD CONSTRAINT nyc_neighborhood_geometries_neighborhood_unique UNIQUE (neighborhood)`);
 
     await Promise.all([
       ['Harlem', 'Manhattan', HARLEM],
       ['Chelsea', 'Manhattan', CHELSEA],
       ['Mrrisania', 'Bronx', MORRISANIA],
+      ['Morrisania', 'Bronx', MORRISANIA_EAST],
+      ['Waterleigh', null, WATERLEIGH],
     ].map(([neighborhood, borough, at]) => models.NycNeighborhoodGeometries.create({
       neighborhood, borough, geometry: square(at),
     })));
@@ -264,7 +273,18 @@ describe('slug neighborhood migrations on Postgres', () => {
   it('corrects the misspelled neighborhood names', async () => {
     const names = (await select('SELECT neighborhood FROM nyc_neighborhood_geometries'))
       .map(row => row.neighborhood).sort();
-    expect(names).toEqual(['Chelsea', 'Harlem', 'Morrisania']);
+    expect(names).toEqual(['Chelsea', 'Harlem', 'Morrisania', 'Westerleigh']);
+  });
+
+  it('merges a misspelled half into the correctly spelled polygon', async () => {
+    const point = ([lng, lat]) => `ST_SetSRID(ST_MakePoint(${lng}, ${lat}), 4326)`;
+    const [merged] = await select(`SELECT GeometryType(geometry) AS type, borough,
+        ST_Contains(geometry, ${point(MORRISANIA)}) AS misspelled_half,
+        ST_Contains(geometry, ${point(MORRISANIA_EAST)}) AS correct_half
+      FROM nyc_neighborhood_geometries WHERE neighborhood = 'Morrisania'`);
+    expect(merged).toEqual({
+      type: 'POLYGON', borough: 'Bronx', misspelled_half: true, correct_half: true,
+    });
   });
 
   it('gives the affected slugs their neighborhood, oldest location first', async () => {
