@@ -44,7 +44,7 @@ jobs:
           exit 1
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # The tip check below compares the dispatched SHA against staging's
           # remote tip, so a shallow clone suffices for the build.
@@ -72,7 +72,7 @@ jobs:
           node scripts/check-staging-artifacts-env.mjs --offline --env-name STAGING_ARTIFACTS
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -145,7 +145,7 @@ jobs:
           cat manifest.json
 
       - name: Configure AWS credentials (publish-only role)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::804253134887:role/streetlives-api-github-artifact-publisher
           aws-region: us-east-1
