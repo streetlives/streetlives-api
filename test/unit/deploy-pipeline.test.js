@@ -463,6 +463,14 @@ describe('the database migration action', () => {
 
       connecting.forEach(step => expect(steps.indexOf(guard)).toBeLessThan(steps.indexOf(step)));
     });
+
+    // The guard looks for ssl.js by name, and deploy-prod.yml's rollback path loads these files
+    // through the Babel config of a revision that may not be able to compile TypeScript.
+    ['ssl.js', 'strings.js'].forEach((file) => {
+      it(`keeps src/utils/${file} as plain JavaScript`, () => {
+        expect(fs.existsSync(path.resolve(__dirname, '../../src/utils', file))).toBe(true);
+      });
+    });
   });
 });
 

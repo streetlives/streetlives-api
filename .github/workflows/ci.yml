@@ -72,4 +72,7 @@ jobs:
         run: psql -h localhost -U streetlives -d test -c "CREATE EXTENSION IF NOT EXISTS postgis; CREATE EXTENSION IF NOT EXISTS fuzzystrmatch;"
         env:
           PGPASSWORD: password
+      # --if-present: deploy-prod.yml's rollback path runs this workflow against
+      # revisions that predate the script.
+      - run: npm run check-types --if-present
       - run: npm test

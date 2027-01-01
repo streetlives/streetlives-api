@@ -52,11 +52,16 @@ const sequelize = new Sequelize(
   sequelizeOptions,
 );
 
+const isModelFile = file => /\.(js|ts)$/.test(file) && !file.endsWith('.d.ts');
+
 fs
   .readdirSync(__dirname)
-  .filter(file => (file.indexOf('.') !== 0) && (file !== basename) && (file.slice(-3) === '.js'))
+  .filter(file => (file.indexOf('.') !== 0) && (file !== basename) && isModelFile(file))
   .forEach((file) => {
-    const model = require(`./${file}`)(sequelize, DataTypes, Op);
+    // Models still on `module.exports` and converted ones on `export default` coexist here.
+    const loaded = require(`./${file}`);
+    const defineModel = loaded.default || loaded;
+    const model = defineModel(sequelize, DataTypes, Op);
     db[model.name] = model;
   });
 
