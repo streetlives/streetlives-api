@@ -21,7 +21,13 @@
 //
 // Slugs aren't validation data: handle_locations_update_trigger ignores the slug column, so this
 // leaves last_validated_at alone. The response cache can't see these writes; set a new
-// CACHE_KEY_PREFIX after deploying. down is a no-op: every replaced slug redirects to its location.
+// CACHE_KEY_PREFIX after deploying, and again after a revert.
+//
+// up records what it changes in slug_regeneration_changes and slug_regeneration_redirects, and down
+// restores the slugs and redirects from them. down leaves alone a location whose slug has changed
+// again since, or whose old slug another location has taken, and logs it. The slugs it takes back
+// keep redirecting to their location, so links made in the meantime still work. Until this
+// migration is removed or fixed, the next db:migrate after a revert applies it again.
 
 const GAP_STARTED = '2025-02-12';
 
@@ -65,6 +71,20 @@ const SELECT_CANDIDATES = `
       )
     )`;
 
+const CREATE_CHANGE_RECORD = `
+  CREATE TABLE IF NOT EXISTS slug_regeneration_changes (
+    location_id uuid PRIMARY KEY,
+    old_slug varchar(255) NOT NULL,
+    new_slug varchar(255) NOT NULL,
+    position bigserial,
+    restored boolean NOT NULL DEFAULT false
+  );
+  -- Where each old and new slug redirected before; NULL if it didn't.
+  CREATE TABLE IF NOT EXISTS slug_regeneration_redirects (
+    slug varchar(255) PRIMARY KEY,
+    location_id uuid
+  )`;
+
 const REGENERATE = `
   DO $$
   DECLARE
@@ -79,6 +99,13 @@ const REGENERATE = `
       new_slug := get_slug(candidate.id);
       CONTINUE WHEN new_slug IS NULL OR new_slug = candidate.slug;
 
+      -- Before the update, whose trigger adds a redirect.
+      INSERT INTO slug_regeneration_redirects (slug, location_id)
+      SELECT touched.slug, r.location_id
+      FROM unnest(ARRAY[candidate.slug, new_slug]) AS touched(slug)
+      LEFT JOIN location_slug_redirects r ON r.slug = touched.slug
+      ON CONFLICT DO NOTHING;
+
       -- Only if nothing else has changed the slug since it was selected.
       UPDATE locations SET slug = new_slug WHERE id = candidate.id AND slug = candidate.slug;
       CONTINUE WHEN NOT FOUND;
@@ -86,11 +113,48 @@ const REGENERATE = `
       UPDATE location_slug_redirects SET location_id = candidate.id, updated_at = NOW()
       WHERE slug IN (candidate.slug, new_slug) AND location_id <> candidate.id;
 
+      INSERT INTO slug_regeneration_changes (location_id, old_slug, new_slug)
+      VALUES (candidate.id, candidate.slug, new_slug)
+      ON CONFLICT (location_id) DO UPDATE SET new_slug = EXCLUDED.new_slug;
+
       changed := changed + 1;
     END LOOP;
 
     RAISE NOTICE 'Regenerated % location slugs', changed;
     PERFORM set_config('slug_regeneration.changed', changed::text, true);
+  END $$`;
+
+// Last change first: a location can have been given a slug that another had just left, and has to
+// give it up before the other can have it back.
+const RESTORE = `
+  DO $$
+  DECLARE
+    change record;
+  BEGIN
+    FOR change IN SELECT * FROM slug_regeneration_changes ORDER BY position DESC
+    LOOP
+      UPDATE locations SET slug = change.old_slug
+      WHERE id = change.location_id AND slug = change.new_slug
+        AND NOT slug_exists(change.old_slug, change.location_id);
+
+      IF FOUND THEN
+        UPDATE slug_regeneration_changes SET restored = true
+        WHERE location_id = change.location_id;
+      END IF;
+    END LOOP;
+
+    -- Redirects that up added from slugs that are in use again.
+    DELETE FROM location_slug_redirects r
+    USING slug_regeneration_changes c, slug_regeneration_redirects before
+    WHERE c.restored AND r.slug = c.old_slug
+      AND before.slug = r.slug AND before.location_id IS NULL;
+
+    -- Redirects that up repointed. One whose location has been deleted would be gone anyway.
+    UPDATE location_slug_redirects r SET location_id = before.location_id, updated_at = NOW()
+    FROM slug_regeneration_changes c, slug_regeneration_redirects before
+    WHERE c.restored AND r.slug IN (c.old_slug, c.new_slug)
+      AND before.slug = r.slug AND before.location_id <> r.location_id
+      AND EXISTS (SELECT 1 FROM locations l WHERE l.id = before.location_id);
   END $$`;
 
 export default {
@@ -115,6 +179,7 @@ export default {
         corrected: MISSPELLINGS.map(([, corrected]) => corrected),
       },
     });
+    await run(CREATE_CHANGE_RECORD);
     await run(REGENERATE);
     const [{ changed }] = await run(
       "SELECT current_setting('slug_regeneration.changed') AS changed",
@@ -124,5 +189,37 @@ export default {
     console.log(`Regenerated ${changed} location slugs`);
   }),
 
-  down: async () => {},
+  down: queryInterface => queryInterface.sequelize.transaction(async (transaction) => {
+    const { SELECT } = queryInterface.sequelize.QueryTypes;
+    const run = (sql, options = {}) => queryInterface.sequelize.query(sql, {
+      transaction,
+      ...options,
+    });
+
+    // Stage ran this migration before it recorded its changes.
+    const [{ recorded }] = await run(
+      "SELECT to_regclass('slug_regeneration_changes') IS NOT NULL AS recorded",
+      { type: SELECT },
+    );
+    if (!recorded) {
+      throw new Error('Cannot restore the old slugs: this database has no '
+        + 'slug_regeneration_changes table, so the migration ran here before it recorded them.');
+    }
+
+    await run("SET LOCAL statement_timeout = '15min'");
+    await run(RESTORE);
+    const changes = await run(
+      `SELECT c.*, l.slug AS current_slug FROM slug_regeneration_changes c
+        LEFT JOIN locations l ON l.id = c.location_id ORDER BY c.position`,
+      { type: SELECT },
+    );
+    await run('DROP TABLE slug_regeneration_changes, slug_regeneration_redirects');
+
+    const skipped = changes.filter(change => !change.restored);
+    /* eslint-disable no-console */
+    console.log(`Restored ${changes.length - skipped.length} location slugs`);
+    skipped.forEach(change => console.log(`Left ${change.location_id} at ${change.current_slug} `
+      + `(was ${change.old_slug}, regenerated as ${change.new_slug})`));
+    /* eslint-enable no-console */
+  }),
 };
