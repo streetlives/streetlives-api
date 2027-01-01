@@ -1,1 +1,7 @@
 *.geojson filter=lfs diff=lfs merge=lfs -text
+# STREET-39: files bash consumes must never carry CRLF - a \r breaks the
+# entrypoint's shebang in the container and the step scripts the unit tests
+# execute. eol=lf forces LF on checkout too, so a build or test run from any
+# platform sees the bytes the container will.
+docker/migrator/*.sh text eol=lf
+.github/workflows/publish-staging-migrator.yml text eol=lf

@@ -1,7 +1,12 @@
 import Joi from 'joi';
 import { col, fn, cast, literal, Op } from 'sequelize';
+import {
+  CognitoIdentityProviderClient,
+  ListUsersCommand,
+} from '@aws-sdk/client-cognito-identity-provider';
 import commentSchemas from './validation/comments';
 import models from '../models';
+import config from '../config';
 import { createInstance, destroyInstance, updateInstance } from '../services/data-changes';
 import { ForbiddenError, NotFoundError } from '../utils/errors';
 import { regenerateHighlightsForLocation } from './comment-highlights';
@@ -10,16 +15,51 @@ import { hasOrganizationScope, requireOrganizationScope } from '../services/orga
 import { extractCommentContent } from '../utils/helpers';
 import { getClientIp } from '../utils/request';
 
-import {
-  CognitoIdentityProviderClient,
-  ListUsersCommand,
-} from '@aws-sdk/client-cognito-identity-provider';
+// Which Cognito user pool POST /comments lists to find the providers to notify
+// about new feedback (STREET-32). The id used to be hardcoded; it now comes from
+// USER_POOL_ID via src/config.js. The fallback exists because old staging and
+// production still share the StreetTeam pool and deploy this code with the var
+// unset - unset must keep listing that pool, exactly as before. New staging
+// opts in by setting the var to its own pool id (infra's
+// staging-streetlives-identity stack output). The id is read through the config
+// getter at every use and the SDK client is built lazily on first use, so
+// importing this module never needs the var, AWS credentials or a network.
+const LEGACY_USER_POOL_ID = 'us-east-1_EvBbozIjd';
+const USER_POOL_ID_PATTERN = /^us-east-1_[A-Za-z0-9]{6,}$/;
 
-const client = new CognitoIdentityProviderClient({
-  region: 'us-east-1',
-});
+let client = null;
 
-const getAllUsers = async (userPoolId) => {
+const getClient = () => {
+  if (!client) {
+    client = new CognitoIdentityProviderClient({
+      region: 'us-east-1',
+    });
+  }
+  return client;
+};
+
+// A set-but-malformed USER_POOL_ID fails here, at first use, rather than
+// silently falling back to the legacy pool: a typo would otherwise quietly aim
+// provider notifications at the wrong pool. The empty string counts as unset,
+// since deployment plumbing often clears a variable that way. The throw reaches
+// create's fire-and-forget catch below, which logs it (naming the var) and
+// leaves the comment itself untouched - POST /comments is public feedback, and
+// a notification misconfiguration must not take it down.
+const getUserPoolId = () => {
+  const poolId = config.commentsUserPoolId;
+  if (poolId && !USER_POOL_ID_PATTERN.test(poolId)) {
+    const detail = `USER_POOL_ID "${poolId}" is not a valid Cognito user pool id `
+      + '(expected us-east-1_<alphanumeric>, e.g. us-east-1_EvBbozIjd). '
+      + 'Fix or unset the USER_POOL_ID environment variable.';
+    throw new Error(detail);
+  }
+  return poolId || LEGACY_USER_POOL_ID;
+};
+
+// Exported for test/unit/comments-user-pool.test.js, which pins the pool-id
+// contract without a Cognito pool. create below is the only caller.
+export const getAllUsers = async () => {
+  const userPoolId = getUserPoolId();
   let users = [];
   let paginationToken;
 
@@ -30,7 +70,7 @@ const getAllUsers = async (userPoolId) => {
       Limit: 60, // Maximum allowed per request
     });
 
-    const response = await client.send(command);
+    const response = await getClient().send(command);
     users = users.concat(response.Users);
     paginationToken = response.PaginationToken;
   } while (paginationToken);
@@ -140,7 +180,7 @@ export default {
       });
       const extractedContent = extractCommentContent(postedComment.content);
 
-      getAllUsers('us-east-1_EvBbozIjd')
+      getAllUsers()
         .then((users) => {
           const matchedUsers = users.filter(user =>
             user.Attributes.some(attr =>
@@ -255,7 +295,7 @@ export default {
 
       res.status(201)
         .send(postedReply);
-      
+
     } catch (err) {
       next(err);
     }

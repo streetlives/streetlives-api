@@ -32,7 +32,8 @@
     "package-deploy:prod": "npm run clean && npm run build && npm run package && npm run deploy:prod",
     "setup": "npm install && (aws s3api get-bucket-location --bucket $npm_package_config_s3BucketName --region $npm_package_config_region || npm run create-bucket) && npm run package-deploy",
     "sequelize:migration:generate": "sequelize-cli migration:generate --name",
-    "sequelize:db:migrate": "sequelize-cli db:migrate"
+    "sequelize:db:migrate": "sequelize-cli db:migrate",
+    "db:schema-snapshot": "./scripts/schema-snapshot.sh"
   },
   "author": "",
   "license": "MIT",

@@ -91,4 +91,12 @@ export default {
       return Math.max(0, parseNumber(process.env.CHANGE_FEED_SETTLE_SECONDS, 120));
     },
   },
+  // Cognito user pool whose users POST /comments lists to find the providers to
+  // notify (STREET-32, src/controllers/comments.js). Unset everywhere that still
+  // shares the StreetTeam pool - old staging and production - so those keep the
+  // legacy behavior exactly; new staging sets it to its own pool id (infra's
+  // staging-streetlives-identity stack output). A getter, like the ones above,
+  // so tests can flip it without re-importing the module graph; comments.js
+  // validates the shape at first use.
+  get commentsUserPoolId() { return process.env.USER_POOL_ID; },
 };
