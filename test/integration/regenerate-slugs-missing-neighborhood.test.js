@@ -94,6 +94,27 @@ describe('slug neighborhood migrations on Postgres', () => {
   let columnsBefore;
   let validatedBefore;
   let migrationLog;
+  let slugsBefore;
+  let redirectsBefore;
+
+  const allSlugs = () => select('SELECT id, slug FROM locations ORDER BY id');
+  const allRedirects = () => select(`SELECT slug, location_id
+    FROM location_slug_redirects ORDER BY slug`);
+  const logged = async (run) => {
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await run();
+      return log.mock.calls.map(call => call.join(' '));
+    } finally {
+      log.mockRestore();
+    }
+  };
+  const up = () => logged(() => slugMigration.up(queryInterface, Sequelize));
+  const down = () => logged(() => slugMigration.down(queryInterface, Sequelize));
+  const setSlug = (location, slug) => sequelize.query(
+    'UPDATE locations SET slug = :slug WHERE id = :id',
+    { replacements: { id: location.id, slug } },
+  );
 
   const createLocation = async (key, {
     organization, at, slug, createdAt = '2026-01-01', address = '1 Main St',
@@ -195,6 +216,15 @@ describe('slug neighborhood migrations on Postgres', () => {
       organization: hospitality, at: HARLEM, slug: 'project-hospitality',
     });
 
+    // The second takes the slug that the first gives up.
+    const [relay, relayStop] = await Promise.all(['Relay', 'Relay Stop'].map(org));
+    await createLocation('relayFirst', {
+      organization: relay, at: CHELSEA, slug: 'relay-stop-harlem', createdAt: '2025-06-01',
+    });
+    await createLocation('relaySecond', {
+      organization: relayStop, at: HARLEM, slug: 'relay-stop', createdAt: '2025-07-01',
+    });
+
     // Set before the gap: left alone even though it has no neighborhood.
     await createLocation('older', {
       organization: older, at: HARLEM, slug: 'older-org', createdAt: '2024-06-01',
@@ -217,6 +247,8 @@ describe('slug neighborhood migrations on Postgres', () => {
     await createLocation('nowhere', { organization: nowhere, at: NOWHERE, slug: 'nowhere-org' });
 
     columnsBefore = await viewColumns();
+    slugsBefore = await allSlugs();
+    redirectsBefore = await allRedirects();
     validatedBefore = await select('SELECT id, last_validated_at::text AS at FROM locations');
 
     await viewMigration.up(queryInterface, Sequelize);
@@ -291,7 +323,7 @@ describe('slug neighborhood migrations on Postgres', () => {
     expect(await slugOf(locations.safeHorizon)).toBe('safe-horizon-harlem');
     expect(await slugOf(locations.safeHorizon125th)).toBe('safe-horizon-harlem-209-w-125th-st');
     expect(await slugOf(locations.acacia)).toBe('acacia-network-morrisania');
-    expect(migrationLog).toEqual(['Regenerated 7 location slugs']);
+    expect(migrationLog).toEqual(['Regenerated 9 location slugs']);
   });
 
   it('lets a location reclaim a slug it used to have', async () => {
@@ -316,6 +348,12 @@ describe('slug neighborhood migrations on Postgres', () => {
     expect(await redirectTarget('project-hospitality')).toBe(locations.hospitality.id);
   });
 
+  it('gives a location the slug that another has just left', async () => {
+    expect(await slugOf(locations.relayFirst)).toBe('relay-chelsea');
+    expect(await slugOf(locations.relaySecond)).toBe('relay-stop-harlem');
+    expect(await redirectTarget('relay-stop-harlem')).toBe(locations.relaySecond.id);
+  });
+
   it('leaves the other slugs alone', async () => {
     expect(await slugOf(locations.older)).toBe('older-org');
     expect(await slugOf(locations.jewishBoard)).toBe('jewish-board-chelsea');
@@ -331,14 +369,82 @@ describe('slug neighborhood migrations on Postgres', () => {
   });
 
   it('changes nothing when run again', async () => {
-    const before = await select('SELECT id, slug FROM locations ORDER BY id');
-    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
-    try {
-      await slugMigration.up(queryInterface, Sequelize);
-      expect(log).toHaveBeenCalledWith('Regenerated 0 location slugs');
-    } finally {
-      log.mockRestore();
-    }
-    expect(await select('SELECT id, slug FROM locations ORDER BY id')).toEqual(before);
+    const before = await allSlugs();
+    expect(await up()).toEqual(['Regenerated 0 location slugs']);
+    expect(await allSlugs()).toEqual(before);
+  });
+
+  describe('down', () => {
+    let slugsAfterUp;
+
+    it('restores every slug and redirect, and keeps the new slugs working', async () => {
+      slugsAfterUp = await allSlugs();
+
+      expect(await down()).toEqual(['Restored 9 location slugs']);
+
+      expect(await allSlugs()).toEqual(slugsBefore);
+      const oldSlugs = slugsBefore.map(({ slug }) => slug);
+      const redirectedBefore = redirectsBefore.map(({ slug }) => slug);
+      const added = slugsAfterUp
+        .filter(({ slug }) => !oldSlugs.includes(slug) && !redirectedBefore.includes(slug))
+        .map(({ id, slug }) => ({ slug, location_id: id }));
+      expect(added).toContainEqual({
+        slug: 'safe-horizon-harlem', location_id: locations.safeHorizon.id,
+      });
+      const redirects = await allRedirects();
+      expect(redirects).toHaveLength(redirectsBefore.length + added.length);
+      expect(redirects).toEqual(expect.arrayContaining([...redirectsBefore, ...added]));
+    });
+
+    it('does not touch last_validated_at', async () => {
+      const after = await select('SELECT id, last_validated_at::text AS at FROM locations');
+      expect(after).toHaveLength(validatedBefore.length);
+      expect(after).toEqual(expect.arrayContaining(validatedBefore));
+    });
+
+    it('refuses, without changing anything, when up recorded no changes', async () => {
+      const before = await allSlugs();
+      await expect(down()).rejects.toThrow('no slug_regeneration_changes table');
+      expect(await allSlugs()).toEqual(before);
+    });
+
+    it('can be followed by up again', async () => {
+      expect(await up()).toEqual(['Regenerated 9 location slugs']);
+      expect(await allSlugs()).toEqual(slugsAfterUp);
+    });
+
+    it('leaves alone slugs that changed since or were taken', async () => {
+      await setSlug(locations.acacia, 'acacia-renamed');
+      await setSlug(locations.nowhere, 'femgyn');
+      // relayFirst can only have its slug back if relaySecond gives it up.
+      await setSlug(locations.older, 'relay-stop');
+      // The Faith Church location, which a repointed redirect used to lead to.
+      await models.PhysicalAddress.destroy({ where: { location_id: locations.faith.id } });
+      await sequelize.query('DELETE FROM locations WHERE id = :id', {
+        replacements: { id: locations.faith.id },
+      });
+
+      const log = await down();
+
+      expect(log[0]).toBe('Restored 5 location slugs');
+      expect(log.slice(1).sort()).toEqual([
+        `Left ${locations.acacia.id} at acacia-renamed `
+          + '(was acacia-network-mrrisania, regenerated as acacia-network-morrisania)',
+        `Left ${locations.femgyn.id} at femgyn-chelsea `
+          + '(was femgyn, regenerated as femgyn-chelsea)',
+        `Left ${locations.relayFirst.id} at relay-chelsea `
+          + '(was relay-stop-harlem, regenerated as relay-chelsea)',
+        `Left ${locations.relaySecond.id} at relay-stop-harlem `
+          + '(was relay-stop, regenerated as relay-stop-harlem)',
+      ].sort());
+      expect(await slugOf(locations.hospitality)).toBe('project-hospitality');
+      expect(await redirectTarget('project-hospitality-harlem')).toBe(locations.hospitality.id);
+      // Redirects of the locations left alone stay as up made them.
+      expect(await redirectTarget('acacia-network-mrrisania')).toBe(locations.acacia.id);
+      expect(await redirectTarget('relay-stop')).toBe(locations.relaySecond.id);
+
+      const slugs = (await allSlugs()).map(({ slug }) => slug);
+      expect(new Set(slugs).size).toBe(slugs.length);
+    });
   });
 });

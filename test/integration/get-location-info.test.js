@@ -156,8 +156,8 @@ describe('get location info', () => {
         closed: false,
         opensAt: '10:00',
         closesAt,
-        validFrom: '2026-12-25',
-        validTo: '2026-12-25',
+        validFrom: '2999-12-25',
+        validTo: '2999-12-25',
       });
       await request(app)
         .patch(`/services/${service.id}`)
