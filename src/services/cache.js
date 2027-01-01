@@ -29,7 +29,12 @@
 //
 // Keys are `locations:{<slug>}:body` and `locations:{<slug>}:token`. The braces are a hash tag:
 // ElastiCache Serverless is a cluster, and a script or multi-key DEL may only touch one slot.
-import { randomUUID } from 'crypto';
+//
+// Map pins (GET /locations?locationFieldsOnly=true) are cached too, under different rules: see
+// "Map pins" below.
+import { createHash, randomUUID } from 'crypto';
+import { promisify } from 'util';
+import zlib from 'zlib';
 import Redis from 'ioredis';
 import config from '../config';
 
@@ -67,6 +72,36 @@ redis.call('PERSIST', KEYS[2])
 return 1
 `;
 
+// Map pins. Unlike a location's page, a set of pins can change with almost any write: a location
+// added, moved, closed or recategorised changes every search it appears in. So one token stands for
+// all of them. Each stored response starts with the token it was stored under, and is served only
+// while that token is current: dropping the token invalidates every set of pins in one command.
+// Responses left behind are never served again, and expire after CACHE_PINS_TTL_SECONDS.
+//
+// KEYS[1] the token, KEYS[2] one search's pins. ARGV[1] a new token to use if there is none,
+// ARGV[2] its TTL in seconds. Returns { pins or nil, token }.
+const READ_PINS = `
+local token = redis.call('GET', KEYS[1])
+if not token then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return { false, ARGV[1] }
+end
+local stored = redis.call('GET', KEYS[2])
+if stored and string.sub(stored, 1, #token) == token then
+  return { string.sub(stored, #token + 1), token }
+end
+return { false, token }
+`;
+
+// KEYS[1] the token, KEYS[2] one search's pins. ARGV[1] the token the caller was given, ARGV[2]
+// the compressed response, ARGV[3] its TTL in ms. Returns 1 if stored.
+const STORE_PINS_IF_CURRENT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[1] .. ARGV[2], 'PX', ARGV[3])
+redis.call('PERSIST', KEYS[1])
+return 1
+`;
+
 let client = null;
 
 const logError = (message, err) => {
@@ -92,6 +127,8 @@ const getClient = () => {
     });
     client.defineCommand('readLocation', { numberOfKeys: 2, lua: READ_OR_ISSUE_TOKEN });
     client.defineCommand('storeLocationIfCurrent', { numberOfKeys: 2, lua: STORE_IF_CURRENT });
+    client.defineCommand('readPins', { numberOfKeys: 2, lua: READ_PINS });
+    client.defineCommand('storePinsIfCurrent', { numberOfKeys: 2, lua: STORE_PINS_IF_CURRENT });
     // Without a listener ioredis reports every failed reconnect as an unhandled error event.
     client.on('error', err => logError('connection error', err));
   }
@@ -265,6 +302,93 @@ export const flushLocations = async () => {
     throw firstError;
   }
   return found;
+};
+
+// ---- Map pins ----------------------------------------------------------------------------------
+
+// All pins keys share the {pins} hash tag, so the scripts above can touch the token and a response
+// in one slot.
+const PINS_TOKEN_KEY = 'pins:{pins}:token';
+const pinsKey = search => `pins:{pins}:${createHash('sha256').update(search).digest('hex')}`;
+
+// A longer query string is not one yourpeer sends; don't let arbitrary input become cache keys.
+const MAX_PINS_SEARCH_LENGTH = 4096;
+
+const compress = promisify(zlib.brotliCompress);
+const decompress = promisify(zlib.brotliDecompress);
+// Quality 4 shrinks an unfiltered response (about 1.2 MB of JSON) to about a quarter, in a few ms.
+// That matters because ElastiCache Serverless bills 1 ECPU per KB read or written.
+const BROTLI_OPTIONS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
+
+const pinsEnabled = () => config.cache.enabled && config.cache.pinsTtlSeconds > 0;
+
+// The lifetime of stored pins in ms: CACHE_PINS_TTL_SECONDS, or CACHE_TTL_SECONDS if shorter.
+const pinsTtlMs = () => {
+  const { ttlSeconds, pinsTtlSeconds } = config.cache;
+  return 1000 * (ttlSeconds > 0 ? Math.min(ttlSeconds, pinsTtlSeconds) : pinsTtlSeconds);
+};
+
+// Looks up the cached pins for a search, given as a stable string (see mapPinsSearch in the
+// locations controller). Returns { token, value } like getCachedLocationResponse, with value the
+// JSON string or null. Must be called before Postgres is queried.
+export const getCachedMapPins = async (search) => {
+  const redis = getClient();
+  if (!pinsEnabled() || !redis || redis.status !== 'ready'
+    || search.length > MAX_PINS_SEARCH_LENGTH) {
+    return { token: null, value: null };
+  }
+  try {
+    const [stored, id] = await redis.readPinsBuffer(
+      PINS_TOKEN_KEY,
+      pinsKey(search),
+      randomUUID(),
+      PENDING_TOKEN_TTL_SECONDS,
+    );
+    const token = { search, id: id.toString() };
+    return { token, value: stored ? (await decompress(stored)).toString() : null };
+  } catch (err) {
+    logError('pins read failed', err);
+    return { token: null, value: null };
+  }
+};
+
+// Stores pins under a token from getCachedMapPins, unless they were invalidated since. Awaited by
+// callers, for the same reason as setCachedLocationResponse. Resolves to whether they were stored.
+export const setCachedMapPins = async (token, value) => {
+  const redis = getClient();
+  if (!pinsEnabled() || !redis || !token) {
+    return false;
+  }
+  try {
+    const stored = await redis.storePinsIfCurrent(
+      PINS_TOKEN_KEY,
+      pinsKey(token.search),
+      token.id,
+      await compress(Buffer.from(value), BROTLI_OPTIONS),
+      String(pinsTtlMs()),
+    );
+    return stored === 1;
+  } catch (err) {
+    logError('pins write failed', err);
+    return false;
+  }
+};
+
+// Invalidates every cached set of pins. Never throws: it runs in an afterCommit hook. Waits for the
+// connection like invalidateLocationSlugs, though stored pins also expire on their own.
+export const invalidateMapPins = async () => {
+  if (!config.cache.enabled) {
+    return;
+  }
+  try {
+    const redis = await readyClient();
+    if (!redis) {
+      throw new Error(`not connected (${client ? client.status : 'no client'})`);
+    }
+    await redis.del(PINS_TOKEN_KEY);
+  } catch (err) {
+    logError('invalidation of the map pins failed; they stay cached until they expire', err);
+  }
 };
 
 // Test-only: drops the client so the next call builds one from the current environment.

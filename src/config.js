@@ -74,6 +74,9 @@ export default {
     // 0 (the default) keeps entries until a write invalidates them; a positive value caps their
     // lifetime as a safety net.
     get ttlSeconds() { return parseNumber(process.env.CACHE_TTL_SECONDS, 0); },
+    // Map pins (GET /locations?locationFieldsOnly=true) always expire: every write drops all of
+    // them at once, and leaves the ones it replaced behind. 0 stops caching them.
+    get pinsTtlSeconds() { return parseNumber(process.env.CACHE_PINS_TTL_SECONDS, 600); },
     // Lets one cache serve several environments without their keys colliding.
     get keyPrefix() { return process.env.CACHE_KEY_PREFIX || ''; },
     get connectTimeoutMs() { return parseNumber(process.env.CACHE_CONNECT_TIMEOUT_MS, 1000); },

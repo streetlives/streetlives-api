@@ -21,7 +21,7 @@
 // stale data served forever.
 import models from '../models';
 import config from '../config';
-import { invalidateLocationSlugs, flushLocations } from './cache';
+import { invalidateLocationSlugs, flushLocations, invalidateMapPins } from './cache';
 
 const LINK_FIELDS = {
   location_id: 'locationIds',
@@ -114,6 +114,9 @@ const resolveSlugs = async (locationIds, transaction) => {
 };
 
 const afterCommit = state => async () => {
+  // Any write that can change a location's page can change the map pins too, often of many
+  // searches at once, so they all go. invalidateMapPins never throws.
+  await invalidateMapPins();
   // Runs inside Sequelize's commit(), which awaits it: a throw here would turn a committed write
   // into a 500, so nothing escapes.
   try {
